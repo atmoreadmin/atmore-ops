@@ -136,6 +136,7 @@ function SyncIndicator() {
 
 const NAV = [
   { path: '/dashboard',    label: 'Dashboard' },
+  { path: '/secretary',    label: 'Secretary' },
   { path: '/calendar',     label: 'Calendar' },
   { sep: true },
   { path: '/properties',   label: 'Properties' },
@@ -268,6 +269,10 @@ function App() {
     return { vacateDue, untagged, tasksDue };
   }, [store]);
 
+  // Urgent Secretary items for the nav badge. Computed every render (not in the memo
+  // above): useStore() returns the same mutated state object, so a memo keyed on it goes stale.
+  try { counts.secretary = typeof getActiveSecretaryItems === 'function' ? getActiveSecretaryItems().filter(i => i.level === 'high').length : 0; } catch (e) { counts.secretary = 0; }
+
   // Route resolution
   const segs = route.split('/').filter(Boolean);
   const top = segs[0] || 'dashboard';
@@ -277,6 +282,8 @@ function App() {
     screen = <PropertyScreen propertyId={segs[1]} subtab={segs[2] || 'capture'} />;
   } else if (top === 'dashboard') {
     screen = <DashboardScreen />;
+  } else if (top === 'secretary') {
+    screen = typeof SecretaryScreen === 'function' ? <SecretaryScreen /> : <DashboardScreen />;
   } else if (top === 'calendar') {
     screen = <CalendarScreen />;
   } else if (top === 'rent') {
@@ -352,6 +359,7 @@ function App() {
             if (n.path === '/rent' && counts.vacateDue) { count = counts.vacateDue; alert = true; }
             if (n.path === '/transactions' && counts.untagged) { count = counts.untagged; alert = true; }
             if (n.path === '/calendar' && counts.tasksDue) { count = counts.tasksDue; alert = true; }
+            if (n.path === '/secretary' && counts.secretary) { count = counts.secretary; alert = true; }
             return (
               <div key={n.path}
                 onClick={() => nav(n.path)}
