@@ -43,8 +43,6 @@ function TransactionsScreen() {
   const [bucketFilter, setBucketFilter] = useState('all');
   const [onlyUntagged, setOnlyUntagged] = useState(false);
   const [page, setPage] = useState(0);
-  // Jump back to the first page whenever the result set changes underneath us.
-  React.useEffect(() => { setPage(0); }, [search, acctFilter, catFilter, bucketFilter, onlyUntagged, showSelectedOnly, txFocus, sortKey, sortDir]);
   const [selected, setSelected] = useState(new Set());
   const [showSelectedOnly, setShowSelectedOnly] = useState(false);
   const [txFocus, setTxFocus] = useState(() => takeFocus('transactions'));
@@ -58,6 +56,10 @@ function TransactionsScreen() {
   const [addingRule, setAddingRule] = useState(false);
   const [sortKey, setSortKey] = useState('date');
   const [sortDir, setSortDir] = useState('desc');
+  // Jump back to the first page whenever the result set changes underneath us.
+  // Declared after every value it watches: placed above them, showSelectedOnly,
+  // txFocus and the sort were still undefined here, so changing them never reset the page.
+  React.useEffect(() => { setPage(0); }, [search, acctFilter, catFilter, bucketFilter, onlyUntagged, showSelectedOnly, txFocus, sortKey, sortDir]);
   const [columnsOpen, setColumnsOpen] = useState(false);
   const [visibleCols, setVisibleCols] = useState(() => {
     try { const saved = localStorage.getItem(TX_LIST_COLS_KEY); if (saved) return JSON.parse(saved); } catch (e) {}
