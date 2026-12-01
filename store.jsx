@@ -583,6 +583,7 @@ const Store = {
     // months-old unpaid charge never reached the Late filter used to find non-payers.
     if (healRentStatuses(this.state)) this.save();
     if (healBoolFlags(this.state)) this.save();
+    if (healReducedFlags(this.state)) this.save();
     if (dropBlankTransactions(this.state)) this.save();
 
     // Ensure newer top-level collections exist on older saved states.
@@ -1930,8 +1931,9 @@ function deviceTag() {
   if (_deviceTagCache) return _deviceTagCache;
   let t = null;
   try { t = localStorage.getItem('device_tag'); } catch (e) {}
-  if (!t || !/^[a-z0-9]{2}$/.test(t)) {
-    t = Math.random().toString(36).slice(2, 4).replace(/[^a-z0-9]/g, 'q');
+  // Always a letter first, so the tag can never be read as more digits of the counter.
+  if (!t || !/^[a-z][a-z0-9]$/.test(t)) {
+    t = 'abcdefghijklmnopqrstuvwxyz'[Math.floor(Math.random() * 26)] + Math.random().toString(36).slice(2, 3).replace(/[^a-z0-9]/g, 'q');
     try { localStorage.setItem('device_tag', t); } catch (e) {}
   }
   _deviceTagCache = t || 'zz';
@@ -2096,7 +2098,12 @@ function remintPoisonIds(state) {
   RECORD_COLLS.forEach(coll => {
     const rows = state[coll];
     if (!Array.isArray(rows) || POISON_PARENTS.has(coll)) return;
-    const poison = rows.filter(r => r && typeof r === 'object' && /^[a-z]+\d{13,}/i.test(String(r.id || '')));
+    // 16+ digits. A normal id is a counter of up to 12 digits plus a 2-character device
+    // tag, and a tag made of digits (like "18") runs straight on from the counter, so a
+    // healthy id can show 14 digits in a row. The old 13-digit cutoff flagged those as
+    // poison and re-minted them on every open: the id changed each time, the split
+    // parts lost their parent, and other computers pulled an unsplit copy.
+    const poison = rows.filter(r => r && typeof r === 'object' && /^[a-z]+\d{16,}/i.test(String(r.id || '')));
     if (!poison.length) return;
     // Linear, not quadratic: with 20,000 poisoned rows, calling nextId (a full scan)
     // per row froze the tab at "Loading…" for minutes.
@@ -2209,6 +2216,19 @@ function healBoolFlags(state) {
   });
   state._boolFlagHeal1 = true;
   return fixed || 1;
+}
+// A "settled at a lower rate" month always has its paid amount equal to the lowered
+// charge and is never a prorated month. A flag on a prorated or still-underpaid month
+// is left over from the yes/no misread, and it froze the month so later payments
+// (a housing-authority deposit moved into it) never counted. Runs on every open.
+function isRealReducedSettle(r) {
+  return !!r && r.reducedCharge === true && r.originalCharge != null && r.originalCharge !== '' &&
+    r.prorateDays == null && (Number(r.paid) || 0) >= (Number(r.charge) || 0) - 0.005;
+}
+function healReducedFlags(state) {
+  let fixed = 0;
+  (state.rentLedger || []).forEach(r => { if (r.reducedCharge && !isRealReducedSettle(r)) { r.reducedCharge = false; fixed++; } });
+  return fixed;
 }
 function healRentStatuses(state) {
   const rows = state.rentLedger;
@@ -3554,6 +3574,7 @@ function prorateLedger(ledgerId) {
     if (r.originalCharge == null) r.originalCharge = r.charge;
     r.charge = Math.round(r.originalCharge * pr.factor * 100) / 100;
     r.prorateDays = pr.days; r.prorateDim = pr.dim;
+    r.reducedCharge = false;
     r.splitTenant = null; r.splitPha = null;
     r.status = ledgerStatusFrom(r, s.today);
   });
