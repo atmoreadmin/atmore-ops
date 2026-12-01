@@ -542,7 +542,6 @@ function deserializeFromSheet(pulledData, opts) {
     else if (!Array.isArray(out.linkedTxIds)) out.linkedTxIds = out.linkedTxId ? [out.linkedTxId] : [];
     // A reduced-rate settle always records the original charge; "reduced" with no
     // original is the old yes/no misread, not a real settle.
-    out.reducedCharge = out.reducedCharge === true && out.originalCharge != null && out.originalCharge !== '';
     // "Don't auto-match" is a short-lived local guard after an accidental unmark.
     // The misread wrote TRUE for it on nearly every row in SharePoint, so take this
     // device's own value and never the server's.
@@ -551,6 +550,9 @@ function deserializeFromSheet(pulledData, opts) {
     ['originalCharge', 'prorateDays', 'prorateDim', 'splitTenant', 'splitPha'].forEach(k => {
       if (out[k] === '' || out[k] == null) out[k] = null; else if (typeof out[k] !== 'number') out[k] = isNaN(parseFloat(out[k])) ? null : parseFloat(out[k]);
     });
+    // A real reduced-rate settle: original charge recorded, not prorated, paid in full.
+    out.reducedCharge = typeof isRealReducedSettle === 'function' ? isRealReducedSettle(out)
+      : (out.reducedCharge === true && out.originalCharge != null);
     return out;
   });
   // The Sheet can carry duplicate / mixed-format ledger rows (same tenant+month posted
