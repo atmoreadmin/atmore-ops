@@ -334,6 +334,7 @@ const RG_STYLE = '@media (max-width: 1100px) { .rg-wrap { grid-template-columns:
 // transactions they came from), that property's expenses for the month, and the net.
 // Payments and expenses can be moved or split across months from there — the same
 // month assignment the Rental P&L uses, so both pages always agree.
+const RG_LINK = { background: 'none', border: 'none', padding: 0, color: 'var(--blue)', font: 'inherit', fontSize: 11, cursor: 'pointer' };
 const RG_MON = ['Jan','Feb','Mar','Apr','May','Jun','Jul','Aug','Sep','Oct','Nov','Dec'];
 const RG_MON_LONG = ['January','February','March','April','May','June','July','August','September','October','November','December'];
 function rgShortDate(iso) {
@@ -550,6 +551,9 @@ function YearGridView({ onMarkPaid, onNotice }) {
     if (r) {
       if (r.status === 'paid' || r.status === 'overpaid')
         return <RgCell kind="sage" top={r.status === 'overpaid' ? 'Overpaid' : 'Paid'} bottom={rgShortDate(r.paidOn) || fmtMoney(r.paid)} selected={isSel} onClick={pick} title={'Paid ' + fmtMoney(r.paid) + ' of ' + fmtMoney(r.charge)}/>;
+      const sp8 = typeof rentSplitFor === 'function' ? rentSplitFor(r) : null;
+      if (sp8 && sp8.tenantPaid >= sp8.tenantPart - 0.005 && sp8.phaPaid < sp8.phaPart - 0.005 && (r.paid || 0) > 0 && (r.paid || 0) < (r.charge || 0) - 0.005)
+        return <RgCell kind="blue" top="HA owes" bottom={fmtMoney(Math.min(sp8.phaPart - sp8.phaPaid, (r.charge || 0) - (r.paid || 0)))} selected={isSel} onClick={pick} title={'Tenant share paid · housing authority still owes ' + fmtMoney(sp8.phaPart - sp8.phaPaid)}/>;
       if (r.status === 'upcoming' && !(r.paid > 0))
         return <RgCell kind="blue" top="Due" bottom={fmtMoney(r.charge)} selected={isSel} onClick={pick} title={'Due ' + fmtMoney(r.charge)}/>;
       const owed = rgOwed(r) || Math.max(0, (r.charge || 0) - (r.paid || 0));
@@ -664,7 +668,7 @@ function YearGridView({ onMarkPaid, onNotice }) {
             <Empty icon="☰" title="Pick a month" sub="Click any colored box to see the charge, the payments and bank transactions behind it, and that property's expenses."/>
           </div>
         ) : (
-          <RgMonthPanel tenant={selTenant} ym={sel.ym} row={selRow} pnl={pnlFor(getProperty(selTenant.propertyId))}
+          <RgMonthPanel key={sel.tenantId + '|' + sel.ym} tenant={selTenant} ym={sel.ym} row={selRow} pnl={pnlFor(getProperty(selTenant.propertyId))}
             onMarkPaid={onMarkPaid} onNotice={onNotice} onApply={setApplyRow}/>
         )}
       </Card>
@@ -682,6 +686,16 @@ function RgMonthPanel({ tenant, ym, row, pnl, onMarkPaid, onNotice, onApply }) {
   const paid = row ? (row.paid || 0) : 0;
   const owed = row ? (row.status === 'upcoming' && !(paid > 0) ? charge : rgOwed(row)) : 0;
   const status = !row ? null : (row.status === 'paid' || row.status === 'overpaid' || (owed <= 0.005 && paid > 0)) ? ['Paid', 'sage'] : row.status === 'upcoming' && !(paid > 0) ? ['Coming due', 'blue'] : owed <= 0.005 ? ['No charge', 'ghost'] : paid > 0 ? ['Partly paid', 'ochre'] : ['Unpaid', 'brick'];
+  const split = row && typeof rentSplitFor === 'function' ? rentSplitFor(row) : null;
+  const waitingOnPha = !!(split && paid > 0 && paid < charge - 0.005 && split.tenantPaid >= split.tenantPart - 0.005 && split.phaPaid < split.phaPart - 0.005);
+  if (waitingOnPha && status) status[0] = 'Waiting on housing authority', status[1] = 'blue';
+  const pr = row && typeof prorationFor === 'function' ? prorationFor(tenant, ym) : null;
+  const isProrated = !!(row && row.prorateDays);
+  const adjusted = !!(row && !isProrated && row.originalCharge != null && Math.abs(row.originalCharge - charge) > 0.005);
+  const moveText = pr ? (pr.reason === 'moveOut' ? 'Moved out ' + rgShortDate(tenant.moveOut) : 'Moved in ' + rgShortDate(tenant.moveIn) + (pr.reason === 'both' ? ', out ' + rgShortDate(tenant.moveOut) : '')) : '';
+  const fullRent = row ? (row.originalCharge != null ? row.originalCharge : charge) : 0;
+  const [editAmt, setEditAmt] = useState(null);   // { charge, tenant, pha } while editing
+  const lateFee = row ? lateFeeFor(row) : 0;
   const net = paid - exp.total;
   const linkedPaid = pays.reduce((a, x) => a + x.amt, 0);
   const sec = { padding: '12px 14px', borderTop: '1px solid var(--rule-soft)' };
@@ -702,9 +716,67 @@ function RgMonthPanel({ tenant, ym, row, pnl, onMarkPaid, onNotice, onApply }) {
       ) : (
         <div style={{...sec, borderTop: 0}}>
           <Tag tone={status[1]}>{status[0]}</Tag>
-          <div style={{...line, marginTop: 10}}><span>Rent charged</span><span className="mono">{fmtMoney(charge)}</span></div>
-          {lateFeeFor(row) > 0 && <div style={line}><span>Late fee</span><span className="mono">{fmtMoney(lateFeeFor(row))}</span></div>}
+          <div style={{...line, marginTop: 10}}>
+            <span>Rent charged{isProrated && <span className="tiny dim"> · prorated</span>}{adjusted && <span className="tiny dim"> · adjusted</span>}</span>
+            <span className="mono">{fmtMoney(charge)}</span>
+          </div>
+          {isProrated && (
+            <div className="tiny dim" style={{marginTop: -2}}>
+              {moveText ? moveText + ' · ' : ''}{row.prorateDays} of {row.prorateDim} days of {fmtMoney(fullRent)}
+              {' · '}<button onClick={() => resetLedgerCharge(row.id)} style={RG_LINK}>Undo</button>
+            </div>
+          )}
+          {adjusted && <div className="tiny dim" style={{marginTop: -2}}>Full rent {fmtMoney(fullRent)} · <button onClick={() => resetLedgerCharge(row.id)} style={RG_LINK}>Reset</button></div>}
+          {!isProrated && !adjusted && pr && (
+            <div style={{background: 'var(--blue-tint)', borderRadius: 6, padding: '8px 10px', margin: '6px 0', fontSize: 12}}>
+              <div>{moveText}: charge {pr.days} of {pr.dim} days?</div>
+              <div className="row gap-8 items-center" style={{marginTop: 4}}>
+                <Btn sz="sm" kind="primary" onClick={() => prorateLedger(row.id)}>Prorate to {fmtMoney(Math.round(fullRent * pr.factor * 100) / 100)}</Btn>
+                {split && <span className="tiny dim">Both shares prorate the same way</span>}
+              </div>
+            </div>
+          )}
+          {lateFee > 0 && <div style={line}><span>Late fee · <button onClick={() => waiveLateFee(row.id, true)} style={RG_LINK}>Waive</button></span><span className="mono">{fmtMoney(lateFee)}</span></div>}
+          {row.lateFeeWaived && <div style={line}><span className="dim">Late fee waived · <button onClick={() => waiveLateFee(row.id, false)} style={RG_LINK}>Restore</button></span><span className="mono dim">$0</span></div>}
           <div style={line}><span>Paid so far</span><span className="mono">{fmtMoney(paid)}</span></div>
+          {split && (
+            <div style={{background: 'var(--paper-3)', borderRadius: 6, padding: '8px 10px', margin: '6px 0', fontSize: 12}}>
+              <div className="up dim" style={{fontSize: 10, marginBottom: 4}}>Section 8 split</div>
+              {[['Tenant share', split.tenantPart, split.tenantPaid], ['Housing authority', split.phaPart, split.phaPaid]].map(([label, part, got]) => (
+                <div key={label} style={{display: 'flex', justifyContent: 'space-between', gap: 8, padding: '3px 0'}}>
+                  <span>{label} <span className="mono">{fmtMoney(part)}</span></span>
+                  <span className="mono" style={{color: got >= part - 0.005 ? 'var(--sage)' : got > 0 ? 'var(--ochre)' : 'var(--ink-3)'}}>
+                    {got >= part - 0.005 ? 'Paid' : got > 0 ? fmtMoney(got) + ' paid' : 'Waiting'}
+                  </span>
+                </div>
+              ))}
+              {split.tenantPaid > split.tenantPart + 0.005 && <div className="tiny" style={{color: 'var(--blue)', marginTop: 2}}>Tenant paid {fmtMoney(split.tenantPaid - split.tenantPart)} more than their share</div>}
+              <div className="tiny dim" style={{marginTop: 2}}>Late fees only apply to the tenant share.</div>
+            </div>
+          )}
+          {editAmt ? (
+            <div style={{background: 'var(--paper-3)', borderRadius: 6, padding: '8px 10px', margin: '6px 0', fontSize: 12}}>
+              <label className="row gap-8 items-center" style={{justifyContent: 'space-between', padding: '3px 0'}}>Rent charged
+                <input className="input mono" type="number" step="0.01" value={editAmt.charge} onChange={e => setEditAmt({...editAmt, charge: e.target.value})} style={{width: 110, minWidth: 0}}/></label>
+              {split && <React.Fragment>
+                <label className="row gap-8 items-center" style={{justifyContent: 'space-between', padding: '3px 0'}}>Tenant share
+                  <input className="input mono" type="number" step="0.01" value={editAmt.tenant} onChange={e => setEditAmt({...editAmt, tenant: e.target.value, charge: String(Math.round(((parseFloat(e.target.value) || 0) + (parseFloat(editAmt.pha) || 0)) * 100) / 100)})} style={{width: 110, minWidth: 0}}/></label>
+                <label className="row gap-8 items-center" style={{justifyContent: 'space-between', padding: '3px 0'}}>Housing authority share
+                  <input className="input mono" type="number" step="0.01" value={editAmt.pha} onChange={e => setEditAmt({...editAmt, pha: e.target.value, charge: String(Math.round(((parseFloat(editAmt.tenant) || 0) + (parseFloat(e.target.value) || 0)) * 100) / 100)})} style={{width: 110, minWidth: 0}}/></label>
+              </React.Fragment>}
+              <div className="row gap-8" style={{marginTop: 6}}>
+                <Btn sz="sm" kind="primary" disabled={!(parseFloat(editAmt.charge) >= 0)} onClick={() => {
+                  setLedgerAmounts(row.id, split
+                    ? { charge: parseFloat(editAmt.charge) || 0, tenantPart: parseFloat(editAmt.tenant) || 0, phaPart: parseFloat(editAmt.pha) || 0 }
+                    : { charge: parseFloat(editAmt.charge) || 0 });
+                  setEditAmt(null);
+                }}>Save</Btn>
+                <Btn sz="sm" kind="ghost" onClick={() => setEditAmt(null)}>Cancel</Btn>
+              </div>
+            </div>
+          ) : (
+            <button onClick={() => setEditAmt({ charge: String(charge), tenant: split ? String(split.tenantPart) : '', pha: split ? String(split.phaPart) : '' })} style={RG_LINK}>Adjust amounts</button>
+          )}
           <div style={{...line, borderTop: '1px solid var(--rule-soft)', marginTop: 4, paddingTop: 8, alignItems: 'baseline'}}>
             <b>Still owed</b>
             <span className="mono" style={{fontSize: 24, fontWeight: 500, color: owed && status[1] !== 'blue' ? 'var(--brick)' : 'var(--ink)'}}>{fmtMoney(owed)}</span>
@@ -720,7 +792,12 @@ function RgMonthPanel({ tenant, ym, row, pnl, onMarkPaid, onNotice, onApply }) {
           return (
             <div key={x.tx.id + '-' + x.slice} style={item}>
               <div style={{minWidth: 0}}>
-                <div>{rgShortDate(x.tx.date)} <span className="dim" style={{fontSize: 11}}>· bank deposit</span></div>
+                <div>{rgShortDate(x.tx.date)} <span className="dim" style={{fontSize: 11}}>· bank deposit</span>
+                  {split && (() => { const who = rentPayerFor(row, x.tx); return (
+                    <span className="tiny"> · <Tag tone={who === 'pha' ? 'blue' : 'ghost'}>{who === 'pha' ? 'Housing authority' : 'Tenant'}</Tag>{' '}
+                      <button onClick={() => setRentPayer(row.id, x.tx.id, who === 'pha' ? 'tenant' : 'pha')} style={RG_LINK}>switch</button></span>
+                  ); })()}
+                </div>
                 <div className="tiny dim" style={{overflowWrap: 'anywhere'}}>{x.tx.desc || x.tx.payee || ''}</div>
                 {x.bankYm !== ym && <div className="tiny" style={{color: 'var(--blue)'}}>Received in {rgMonthName(x.bankYm)}, counted here</div>}
                 {others.length > 0 && <div className="tiny" style={{color: 'var(--blue)'}}>Part of a {fmtMoney(x.total)} payment · also counted in {others.map(a => rgMonthName(a.ym)).join(', ')}</div>}
