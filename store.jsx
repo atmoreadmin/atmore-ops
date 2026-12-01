@@ -943,7 +943,8 @@ function ensureLedgerForMonth(month) {
         // Device-tagged (see commitImportRows). This backfill runs automatically on
         // every machine, so an untagged counter collides across devices by design.
         id: nextId(st.rentLedger, 'r', 1), tenantId: t.id, propertyId: t.propertyId,
-        month, charge: t.rent, paid: 0, paidOn: null,
+        // A move-in (or move-out) part way through the month is charged for the days lived there.
+        month, ...prorationCharge(t, month), paid: 0, paidOn: null,
         source: t.source, status, linkedTxId: null,
       });
     });
@@ -3450,6 +3451,10 @@ function lateFeeFor(ledger) {
   if (ledger.status !== 'late' && ledger.status !== 'vacate-due' && ledger.status !== 'partial') return 0;
   // No late fee if paid in full
   if (ledger.paid >= ledger.charge) return 0;
+  // Section 8: the late fee is only about the TENANT's share. A housing-authority
+  // payment that hasn't landed yet is not the tenant being late.
+  const split = rentSplitFor(ledger);
+  if (split && split.tenantPaid >= split.tenantPart - 0.005) return 0;
   // Per-tenant policy (set on the lease): flat or per-day fee, start day, cap.
   const t = (Store.state.tenants || []).find(x => x.id === ledger.tenantId);
   if (t && t.lateFeeAmount != null) {
@@ -3463,7 +3468,7 @@ function lateFeeFor(ledger) {
     if (t.lateFeeMax != null && t.lateFeeMax > 0) fee = Math.min(fee, t.lateFeeMax);
     return Math.round(fee);
   }
-  return Math.round(ledger.charge * LATE_FEE_PCT);
+  return Math.round((split ? split.tenantPart : ledger.charge) * LATE_FEE_PCT);
 }
 function totalOwedFor(ledger) {
   return Math.max(0, ledger.charge - ledger.paid) + lateFeeFor(ledger);
@@ -3477,6 +3482,134 @@ function waiveLateFee(ledgerId, waive = true) {
 
 Object.assign(window, {
   lateFeeFor, totalOwedFor, waiveLateFee, LATE_FEE_PCT,
+});
+
+// ─── Proration (move-in / move-out part way through a month) ───
+// Days actually lived in the home that month, from the tenant's move-in / move-out dates.
+function prorationFor(t, month) {
+  if (!t || !/^\d{4}-\d{2}$/.test(month || '')) return null;
+  const [y, m] = month.split('-').map(Number);
+  const dim = new Date(Date.UTC(y, m, 0)).getUTCDate();
+  const dayOf = d => (d && d.slice(0, 7) === month) ? parseInt(d.slice(8, 10), 10) || null : null;
+  const inDay = dayOf(t.moveIn), outDay = dayOf(t.moveOut);
+  if (!inDay && !outDay) return null;
+  const first = inDay || 1, last = outDay || dim;
+  const days = Math.max(0, last - first + 1);
+  if (days >= dim) return null;
+  return { factor: days / dim, days, dim, first, last, reason: inDay && outDay ? 'both' : inDay ? 'moveIn' : 'moveOut' };
+}
+// Charge fields for a brand-new ledger row: the full rent, or the prorated part of it.
+function prorationCharge(t, month) {
+  const pr = prorationFor(t, month);
+  const rent = t.rent || 0;
+  if (!pr) return { charge: rent };
+  return { charge: Math.round(rent * pr.factor * 100) / 100, originalCharge: rent, prorateDays: pr.days, prorateDim: pr.dim };
+}
+function ledgerStatusFrom(r, today) {
+  const paid = r.paid || 0, charge = r.charge || 0;
+  if (paid > 0 && paid > charge + 0.005 && charge > 0) return 'overpaid';
+  if (paid >= charge - 0.005 && (paid > 0 || charge === 0)) return 'paid';
+  if (paid > 0) return 'partial';
+  return rentStatusFor(r.month, today);
+}
+// Prorate an existing month's charge from the tenant's move-in / move-out date.
+function prorateLedger(ledgerId) {
+  Store.update(s => {
+    const r = s.rentLedger.find(x => x.id === ledgerId);
+    const t = r && s.tenants.find(x => x.id === r.tenantId);
+    const pr = t && prorationFor(t, r.month);
+    if (!pr) return;
+    if (r.originalCharge == null) r.originalCharge = r.charge;
+    r.charge = Math.round(r.originalCharge * pr.factor * 100) / 100;
+    r.prorateDays = pr.days; r.prorateDim = pr.dim;
+    r.splitTenant = null; r.splitPha = null;
+    r.status = ledgerStatusFrom(r, s.today);
+  });
+}
+// Put a month back to the full charge (undo a proration or a hand-adjusted amount).
+function resetLedgerCharge(ledgerId) {
+  Store.update(s => {
+    const r = s.rentLedger.find(x => x.id === ledgerId);
+    if (!r) return;
+    if (r.originalCharge != null) r.charge = r.originalCharge;
+    r.originalCharge = null; r.prorateDays = null; r.prorateDim = null; r.reducedCharge = false;
+    r.splitTenant = null; r.splitPha = null;
+    r.status = ledgerStatusFrom(r, s.today);
+  });
+}
+// Set a month's amounts by hand (e.g. the housing authority prorated differently).
+// tenantPart / phaPart are only for Section 8 leases; leave null to use the lease split.
+function setLedgerAmounts(ledgerId, { charge, tenantPart = null, phaPart = null }) {
+  Store.update(s => {
+    const r = s.rentLedger.find(x => x.id === ledgerId);
+    if (!r || !(charge >= 0)) return;
+    if (r.originalCharge == null && Math.abs(charge - (r.charge || 0)) > 0.005) r.originalCharge = r.charge;
+    // A hand-set amount replaces the day-count proration (Reset brings back the full rent).
+    if (Math.abs(charge - (r.charge || 0)) > 0.005) { r.prorateDays = null; r.prorateDim = null; }
+    r.charge = Math.round(charge * 100) / 100;
+    r.splitTenant = tenantPart != null ? Math.round(tenantPart * 100) / 100 : null;
+    r.splitPha = phaPart != null ? Math.round(phaPart * 100) / 100 : null;
+    r.status = ledgerStatusFrom(r, s.today);
+  });
+}
+
+// ─── Section 8: tenant share vs housing-authority share ───
+const PHA_PAYER_RE = /inlivian|housing auth|housing\s*authority|charlotte housing|\bhcv\b|\bhap\b|section\s*8|voucher|\bpha\b|treasurer/i;
+function isSection8Tenant(t) { return !!t && (t.source === 'Section 8' || t.phaPortion != null) && (Number(t.phaPortion) || 0) > 0; }
+// Who a linked payment came from: a saved choice, else a guess from the bank description.
+const ledgerIdList = v => String(v || '').split(',').map(x => x.trim()).filter(Boolean);
+const ledgerAmt = v => (v == null || v === '' || isNaN(Number(v))) ? null : Number(v);
+function rentPayerFor(r, tx) {
+  if (r && ledgerIdList(r.payerPha).includes(String(tx.id))) return 'pha';
+  if (r && ledgerIdList(r.payerTenant).includes(String(tx.id))) return 'tenant';
+  return PHA_PAYER_RE.test((tx.desc || '') + ' ' + (tx.payee || '')) ? 'pha' : 'tenant';
+}
+// For a Section 8 month: each side's share of the charge and what each has paid.
+// Shares follow the lease split, scaled to this month's charge (so a prorated month
+// prorates both), unless the month was set by hand.
+function rentSplitFor(r) {
+  if (!r) return null;
+  const s = Store.state;
+  const t = (s.tenants || []).find(x => x.id === r.tenantId);
+  if (!isSection8Tenant(t)) return null;
+  const pha = Number(t.phaPortion) || 0, ten = Number(t.tenantPortion) || 0;
+  const full = (pha + ten) || t.rent || 0;
+  const ratio = full ? (r.charge || 0) / full : 0;
+  const st = ledgerAmt(r.splitTenant), sp = ledgerAmt(r.splitPha);
+  const tenantPart = st != null ? st : Math.round(ten * ratio * 100) / 100;
+  const phaPart = sp != null ? sp : Math.round(((r.charge || 0) - tenantPart) * 100) / 100;
+  const p = (s.properties || []).find(x => x.id === r.propertyId);
+  const addrLower = ((p && p.address) || '').toLowerCase().trim();
+  const addrShort = addrLower.split(',')[0].replace(/\s*#\w+\s*$/, '').trim();
+  const tagged = pj => { const pl = (pj || '').toLowerCase().trim(); return !!pl && !!addrLower && (pl === addrLower || pl.includes(addrShort) || addrLower.includes(pl)); };
+  const ids = (r.linkedTxIds && r.linkedTxIds.length) ? r.linkedTxIds : (r.linkedTxId ? [r.linkedTxId] : []);
+  let tenantPaid = 0, phaPaid = 0;
+  ids.forEach(id => {
+    const tx = (s.transactions || []).find(x => x.id === id);
+    if (!tx) return;
+    const amt = txRentAmtForMonth(tx, tagged, r.month);
+    if (!amt) return;
+    if (rentPayerFor(r, tx) === 'pha') phaPaid += amt; else tenantPaid += amt;
+  });
+  // Anything recorded by hand beyond the linked deposits counts as the tenant's.
+  tenantPaid += Math.max(0, (r.paid || 0) - tenantPaid - phaPaid);
+  return { tenantPart, phaPart, tenantPaid, phaPaid };
+}
+function setRentPayer(ledgerId, txId, payer) {
+  Store.update(s => {
+    const r = s.rentLedger.find(x => x.id === ledgerId);
+    if (!r) return;
+    // Kept as two comma-separated id lists so it syncs as plain text columns.
+    const id = String(txId);
+    const pha = ledgerIdList(r.payerPha).filter(x => x !== id), ten = ledgerIdList(r.payerTenant).filter(x => x !== id);
+    (payer === 'pha' ? pha : ten).push(id);
+    r.payerPha = pha.join(','); r.payerTenant = ten.join(',');
+  });
+}
+
+Object.assign(window, {
+  prorationFor, prorationCharge, prorateLedger, resetLedgerCharge, setLedgerAmounts, ledgerStatusFrom,
+  isSection8Tenant, rentPayerFor, rentSplitFor, setRentPayer,
 });
 
 // ─── Tenant rent history ───
