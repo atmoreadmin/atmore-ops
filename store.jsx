@@ -582,6 +582,7 @@ const Store = {
     // state.today was not populated yet — every healed row fell to 'upcoming', so a
     // months-old unpaid charge never reached the Late filter used to find non-payers.
     if (healRentStatuses(this.state)) this.save();
+    if (healBoolFlags(this.state)) this.save();
     if (dropBlankTransactions(this.state)) this.save();
 
     // Ensure newer top-level collections exist on older saved states.
@@ -2189,6 +2190,25 @@ function dropBlankTransactions(state) {
   const dropped = rows.length - keep.length;
   state.transactions = keep;
   return dropped;
+}
+// One-time repair (2026-12) for the yes/no misread: SharePoint returns "FALSE" as a
+// word and the loader read any word as true, so most rent rows came back flagged
+// reducedCharge + noAutoMatch (freezing their paid amount and blocking payments from
+// matching), and some yes/no fields were left as the strings "TRUE"/"FALSE".
+function healBoolFlags(state) {
+  if (state._boolFlagHeal1) return 0;
+  const isYes = v => v === true || v === 'TRUE' || v === 'true' || v === 1 || v === '1';
+  let fixed = 0;
+  (state.rentLedger || []).forEach(r => {
+    if (r.reducedCharge && r.originalCharge == null) { r.reducedCharge = false; fixed++; }
+    if (r.noAutoMatch) { r.noAutoMatch = false; fixed++; }
+    if (typeof r.lateFeeWaived === 'string') { r.lateFeeWaived = isYes(r.lateFeeWaived); fixed++; }
+  });
+  (state.tenants || []).forEach(t => {
+    if (typeof t.lateFeePerDay === 'string') { t.lateFeePerDay = isYes(t.lateFeePerDay); fixed++; }
+  });
+  state._boolFlagHeal1 = true;
+  return fixed || 1;
 }
 function healRentStatuses(state) {
   const rows = state.rentLedger;
