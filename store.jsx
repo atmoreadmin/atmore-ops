@@ -1187,6 +1187,9 @@ function takeFocus(type) {
 // Re-runs the check live so corrected items fall out of a focused review list.
 function liveFocusIds(focus) {
   if (!focus || !focus.ids) return [];
+  // A plain list (not tied to an integrity check, e.g. "these deposits" from the
+  // Rent Roll) has nothing to re-run: show exactly the records that were passed.
+  if (!focus.checkId) return focus.ids.slice();
   const check = buildIntegrityChecks().find(c => c.id === focus.checkId);
   if (!check || !check.focus) return [];
   const stillFailing = new Set(check.focus.ids);
