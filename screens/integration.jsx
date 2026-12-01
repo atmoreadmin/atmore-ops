@@ -181,6 +181,13 @@ const SHEET_SCHEMA = {
       { key: 'linkedTxIds',   label: 'Linked Tx IDs',   type: 'string', notes: 'comma-separated, all payments in the month' },
       { key: 'reducedCharge', label: 'Reduced Charge',  type: 'bool' },
       { key: 'noAutoMatch',   label: 'No Auto Match',   type: 'bool' },
+      { key: 'originalCharge', label: 'Original Charge', type: 'money', notes: 'full rent before a proration or hand adjustment' },
+      { key: 'prorateDays',   label: 'Prorate Days',    type: 'number', notes: 'days lived in the home that month (move-in / move-out)' },
+      { key: 'prorateDim',    label: 'Prorate Of Days', type: 'number', notes: 'days in that month' },
+      { key: 'splitTenant',   label: 'Tenant Share',    type: 'money', notes: 'Section 8: tenant share set by hand for this month' },
+      { key: 'splitPha',      label: 'Housing Authority Share', type: 'money', notes: 'Section 8: housing-authority share set by hand for this month' },
+      { key: 'payerPha',      label: 'Paid By Housing Authority', type: 'string', notes: 'comma-separated transaction ids marked as housing-authority payments' },
+      { key: 'payerTenant',   label: 'Paid By Tenant',  type: 'string', notes: 'comma-separated transaction ids marked as tenant payments' },
     ],
   },
   Transactions: {
