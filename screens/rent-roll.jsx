@@ -3,7 +3,7 @@
 
 function RentRollScreen() {
   const store = useStore();
-  const [view, setView] = useState('current'); // 'current' or 'grid'
+  const [view, setView] = useState('current'); // 'current', 'grid' or 'vacant'
   const [statusFilter, setStatusFilter] = useState('all');
   const [search, setSearch] = useState('');
   const [paidModal, setPaidModal] = useState(null);
@@ -62,7 +62,7 @@ function RentRollScreen() {
           <a onClick={() => nav('/rental-pnl')} className="small" style={{cursor: 'pointer'}}>Money analysis → Rental P&L</a>
           <Segmented
             value={view}
-            options={[{value:'current', label:'Current month'}, {value:'grid', label:'Year grid'}]}
+            options={[{value:'current', label:'Current month'}, {value:'grid', label:'Year grid'}, {value:'vacant', label:'Not rented yet'}]}
             onChange={setView}/>
         </div>
       </div>
@@ -106,7 +106,8 @@ function RentRollScreen() {
           statusCounts={statusCounts}/>
       )}
 
-      {view === 'grid' && <YearGridView />}
+      {view === 'grid' && <YearGridView onMarkPaid={setPaidModal} onNotice={setNoticeModal}/>}
+      {view === 'vacant' && <VacantRentalsView />}
 
       {paidModal && (
         <MarkPaidModal ledgerEntry={paidModal} onClose={() => setPaidModal(null)}/>
@@ -325,97 +326,540 @@ function MatchDiagnosticRow({ row }) {
 }
 
 // ────── C: Year grid view ──────
-function YearGridView() {
+// Below ~1100px the side panel drops under the grid instead of squeezing it.
+const RG_STYLE = '@media (max-width: 1100px) { .rg-wrap { grid-template-columns: 1fr !important; } }';
+// One row per tenant, one box per month. Each box says what actually happened:
+// paid (and when), how much is still owed, or what is coming due. Clicking a box
+// opens the month on the right: the charge, every payment toward it (with the bank
+// transactions they came from), that property's expenses for the month, and the net.
+// Payments and expenses can be moved or split across months from there — the same
+// month assignment the Rental P&L uses, so both pages always agree.
+const RG_MON = ['Jan','Feb','Mar','Apr','May','Jun','Jul','Aug','Sep','Oct','Nov','Dec'];
+const RG_MON_LONG = ['January','February','March','April','May','June','July','August','September','October','November','December'];
+function rgShortDate(iso) {
+  if (!iso || !/^\d{4}-\d{2}-\d{2}/.test(iso)) return '';
+  const [, m, d] = iso.split('-');
+  return RG_MON[parseInt(m, 10) - 1] + ' ' + parseInt(d, 10);
+}
+function rgMonthName(ym) { const [y, m] = (ym || '').split('-'); return RG_MON_LONG[parseInt(m, 10) - 1] + ' ' + y; }
+// Same address match the rent reconciler uses, so the panel lists exactly what it counted.
+function rgTaggedTo(p) {
+  const addrLower = ((p && p.address) || '').toLowerCase().trim();
+  const addrShort = addrLower.split(',')[0].replace(/\s*#\w+\s*$/, '').trim();
+  return pj => { const pl = (pj || '').toLowerCase().trim(); return !!pl && !!addrLower && (pl === addrLower || pl.includes(addrShort) || addrLower.includes(pl)); };
+}
+function rgTenantGroup(t) {
+  if (/oxford/i.test((t && t.name) || '')) return 'oxford';
+  if (t && (t.voucher || /hcv|voucher|inlivian|housing authority|section 8/i.test((t.source || '') + ' ' + (t.program || '')))) return 'voucher';
+  return 'other';
+}
+// What is still owed on one month's charge (late fee included, like the Current month view).
+function rgOwed(r) {
+  if (!r || r.status === 'paid' || r.status === 'overpaid' || r.status === 'upcoming') return 0;
+  return Math.max(0, totalOwedFor(r));
+}
+function rgActiveIn(t, ym) {
+  if (t.moveIn && t.moveIn.slice(0, 7) > ym) return false;
+  if (t.moveOut && t.moveOut.slice(0, 7) < ym) return false;
+  return true;
+}
+// The transactions linked to a rent charge, with the part of each that counts toward it.
+function rgPayments(r, p) {
+  const ids = (r.linkedTxIds && r.linkedTxIds.length) ? r.linkedTxIds : (r.linkedTxId ? [r.linkedTxId] : []);
+  const tagged = rgTaggedTo(p);
+  const txById = new Map((Store.state.transactions || []).map(t => [t.id, t]));
+  const out = [];
+  ids.forEach(id => {
+    const tx = txById.get(id);
+    if (!tx) return;
+    const amt = txRentAmtForMonth(tx, tagged, r.month);
+    if (!amt) return;
+    let slice = null;
+    if (tx.splits && tx.splits.length) {
+      const i = tx.splits.findIndex(sp => tagged(sp.project) && /rent/i.test(sp.category || tx.category || '') && sp.amount > 0);
+      slice = i >= 0 ? i : null;
+    }
+    const src = slice != null ? tx.splits[slice] : tx;
+    const total = (src && src.amount) || 0;
+    const alloc = txMonthAlloc(total, tx.date, src && src.applyMonths);
+    out.push({ tx, amt, slice, total, alloc, bankYm: (tx.date || '').slice(0, 7) });
+  });
+  return out.sort((a, b) => (a.tx.date || '').localeCompare(b.tx.date || ''));
+}
+// Expenses for one property in one month: rental-category charges plus the recurring
+// carrying costs (mortgage, taxes, insurance, HOA) — the same figures as the Rental P&L.
+function rgExpenses(p, ym, pnlYear) {
+  const m = pnlYear && pnlYear.months ? pnlYear.months.find(x => x.ym === ym) : null;
+  const lines = (typeof pnlRentalTx === 'function' ? pnlRentalTx(p) : []).filter(x => x.ym === ym && x.amount < 0 && !x.excluded);
+  return {
+    lines,
+    carry: m ? (m.carry || 0) : 0,
+    carryDetail: m ? (m.carryDetail || []) : [],
+    total: lines.reduce((a, x) => a - x.amount, 0) + (m ? (m.carry || 0) : 0),
+  };
+}
+function rgOpenTransactions(ids, label) {
+  if (ids && ids.length && typeof focusIssue === 'function') focusIssue({ title: label, route: '/transactions', focus: { type: 'transactions', ids } });
+  else nav('/transactions');
+}
+function rgPropertyTxIds(p, ym) {
+  const tagged = rgTaggedTo(p);
+  return (Store.state.transactions || []).filter(t => {
+    const onProp = (t.splits && t.splits.length) ? t.splits.some(sp => tagged(sp.project)) : tagged(t.project);
+    return onProp && txAppliedMonths(t).has(ym);
+  }).map(t => t.id);
+}
+
+const RG_CELL = {
+  paid:    { cls: 'sage',  word: 'Paid' },
+  partial: { cls: 'ochre', word: 'Owes' },
+  late:    { cls: 'brick', word: 'Owes' },
+  due:     { cls: 'blue',  word: 'Due' },
+};
+function RgCell({ kind, top, bottom, selected, onClick, title }) {
+  const tone = {
+    sage:  { bg: 'var(--sage-soft)',  fg: 'var(--sage)',  bd: '#b9cba8' },
+    ochre: { bg: 'var(--ochre-soft)', fg: 'var(--ochre)', bd: '#d9b780' },
+    brick: { bg: 'var(--brick-soft)', fg: 'var(--brick)', bd: '#d8a89e' },
+    blue:  { bg: 'var(--blue-tint)',  fg: 'var(--blue)',  bd: 'var(--blue-soft)' },
+  }[kind];
+  return (
+    <button onClick={onClick} title={title} style={{
+      width: 58, height: 40, margin: '0 auto', borderRadius: 5, cursor: 'pointer', padding: 0,
+      background: tone.bg, color: tone.fg, border: '1px solid ' + tone.bd,
+      outline: selected ? '2px solid var(--ink)' : 'none', outlineOffset: 2,
+      display: 'flex', flexDirection: 'column', alignItems: 'center', justifyContent: 'center',
+      font: 'inherit', fontSize: 10.5, lineHeight: 1.15,
+    }}>
+      <span>{top}</span>
+      <span style={{fontFamily: 'IBM Plex Mono, monospace', fontWeight: 600, fontSize: 11}}>{bottom}</span>
+    </button>
+  );
+}
+
+function YearGridView({ onMarkPaid, onNotice }) {
   const store = useStore();
-  const [year, setYear] = useState(TODAY().slice(0, 4));
-  const months = ['01','02','03','04','05','06','07','08','09','10','11','12'];
-  const monthLabels = ['Jan','Feb','Mar','Apr','May','Jun','Jul','Aug','Sep','Oct','Nov','Dec'];
-  const tenants = getActiveTenants();
-  // build map
+  const today = TODAY();
+  const curYm = today.slice(0, 7);
+  const [year, setYear] = useState(today.slice(0, 4));
+  const [group, setGroup] = useState('all');
+  const [sel, setSel] = useState(null);           // { tenantId, ym }
+  const [applyRow, setApplyRow] = useState(null);  // row for ApplyMonthModal
+  const months = RG_MON.map((_, i) => year + '-' + String(i + 1).padStart(2, '0'));
+
+  // One ledger row per tenant + month (the fullest one if a sync ever doubled it).
   const map = {};
-  store.rentLedger.forEach(r => {
-    map[r.tenantId + '-' + r.month] = r;
+  (store.rentLedger || []).forEach(r => {
+    const ym = (r.month || '').slice(0, 7);
+    if (ym.slice(0, 4) !== year) return;
+    const k = r.tenantId + '|' + ym;
+    if (!map[k] || (r.paid || 0) > (map[k].paid || 0)) map[k] = r;
+  });
+  const withRows = new Set(Object.keys(map).map(k => k.split('|')[0]));
+  const yearEnd = year + '-12', yearStart = year + '-01';
+  let tenants = (store.tenants || []).filter(t =>
+    withRows.has(t.id) ||
+    (t.status === 'active' && (t.rent || 0) > 0 && !(t.moveIn && t.moveIn.slice(0, 7) > yearEnd) && !(t.moveOut && t.moveOut.slice(0, 7) < yearStart)));
+  const counts = { all: tenants.length, oxford: 0, voucher: 0, other: 0 };
+  tenants.forEach(t => { counts[rgTenantGroup(t)]++; });
+  if (group !== 'all') tenants = tenants.filter(t => rgTenantGroup(t) === group);
+  tenants.sort((a, b) => ((a.status === 'active' ? 0 : 1) - (b.status === 'active' ? 0 : 1)) || (a.name || '').localeCompare(b.name || ''));
+
+  // Rental P&L figures per property for this year (expenses + carrying), computed once.
+  const pnlByProp = {};
+  const pnlFor = p => {
+    if (!p) return null;
+    if (!(p.id in pnlByProp)) { try { pnlByProp[p.id] = typeof pnlPropertyYear === 'function' ? pnlPropertyYear(p, parseInt(year, 10)) : null; } catch (e) { pnlByProp[p.id] = null; } }
+    return pnlByProp[p.id];
+  };
+
+  const owedFor = t => months.filter(ym => ym <= curYm).reduce((a, ym) => a + rgOwed(map[t.id + '|' + ym]), 0);
+  const totalOwed = tenants.reduce((a, t) => a + owedFor(t), 0);
+
+  // Bottom rows: rent collected, expenses (unique properties), net.
+  const shownProps = [...new Set(tenants.map(t => t.propertyId))].map(id => getProperty(id)).filter(Boolean);
+  const monthTotals = months.map(ym => {
+    if (ym > curYm) return null;
+    let charged = 0, got = 0;
+    tenants.forEach(t => { const r = map[t.id + '|' + ym]; if (r) { charged += r.charge || 0; got += r.paid || 0; } });
+    if (!charged && !got) return null;
+    const exp = shownProps.reduce((a, p) => a + rgExpenses(p, ym, pnlFor(p)).total, 0);
+    return { charged, got, exp, net: got - exp };
   });
 
-  // Status helpers
-  const cell = (status) => {
-    if (!status) return { bg: 'transparent', color: 'var(--ink-4)', sym: '·', label: '' };
-    if (status === 'paid')        return { bg: 'var(--sage-soft)', color: 'var(--sage)', sym: '✓', label: 'Paid' };
-    if (status === 'overpaid')    return { bg: 'var(--sage-soft)', color: 'var(--sage)', sym: '+', label: 'Overpaid' };
-    if (status === 'upcoming')    return { bg: 'var(--blue-soft)', color: 'var(--blue)',  sym: '•', label: 'Due' };
-    if (status === 'partial')     return { bg: 'var(--ochre-soft)',color: 'var(--ochre)',sym: '½', label: 'Partial' };
-    if (status === 'late')        return { bg: 'var(--brick-soft)',color: 'var(--brick)',sym: '✗', label: 'Late' };
-    if (status === 'vacate-due')  return { bg: 'var(--brick)',     color: 'white',       sym: '!', label: 'Vacate' };
-    return { bg: 'transparent', color: 'var(--ink-4)', sym: '·', label: '' };
-  };
-  const todayMonth = TODAY().slice(5,7);
+  // Default selection: the first box in the current month that still owes money.
+  const selKey = sel ? sel.tenantId + '|' + sel.ym : null;
+  const selTenant = sel ? (store.tenants || []).find(t => t.id === sel.tenantId) : null;
+  const selRow = selKey ? map[selKey] : null;
+
+  function cellFor(t, ym) {
+    const r = map[t.id + '|' + ym];
+    const isSel = selKey === t.id + '|' + ym;
+    const pick = () => setSel({ tenantId: t.id, ym });
+    if (r) {
+      if (r.status === 'paid' || r.status === 'overpaid')
+        return <RgCell kind="sage" top={r.status === 'overpaid' ? 'Overpaid' : 'Paid'} bottom={rgShortDate(r.paidOn) || fmtMoney(r.paid)} selected={isSel} onClick={pick} title={'Paid ' + fmtMoney(r.paid) + ' of ' + fmtMoney(r.charge)}/>;
+      if (r.status === 'upcoming' && !(r.paid > 0))
+        return <RgCell kind="blue" top="Due" bottom={fmtMoney(r.charge)} selected={isSel} onClick={pick} title={'Due ' + fmtMoney(r.charge)}/>;
+      const owed = rgOwed(r) || Math.max(0, (r.charge || 0) - (r.paid || 0));
+      // Nothing left to collect (a $0 or fully covered charge): it reads as paid, not "Owes $0".
+      if (owed <= 0.005 && (r.paid || 0) > 0)
+        return <RgCell kind="sage" top="Paid" bottom={rgShortDate(r.paidOn) || fmtMoney(r.paid)} selected={isSel} onClick={pick} title={'Paid ' + fmtMoney(r.paid)}/>;
+      if (owed <= 0.005)
+        return <button onClick={pick} title="Charge recorded as $0" style={{width: 58, height: 40, margin: '0 auto', borderRadius: 5, border: '1px dashed var(--rule)', background: 'none', color: 'var(--ink-3)', cursor: 'pointer', font: 'inherit', outline: isSel ? '2px solid var(--ink)' : 'none', outlineOffset: 2}}>$0</button>;
+      return <RgCell kind={(r.paid || 0) > 0 ? 'ochre' : 'brick'} top="Owes" bottom={fmtMoney(owed)} selected={isSel} onClick={pick} title={'Paid ' + fmtMoney(r.paid || 0) + ' of ' + fmtMoney(r.charge)}/>;
+    }
+    if (ym <= curYm && rgActiveIn(t, ym) && t.status === 'active')
+      return <div title="No rent charge recorded this month" style={{width: 58, height: 40, margin: '0 auto', borderRadius: 5, border: '1px dashed var(--rule)', color: 'var(--ink-3)', display: 'flex', alignItems: 'center', justifyContent: 'center'}}>—</div>;
+    return <span style={{color: 'var(--ink-4, #b9b09f)'}}>·</span>;
+  }
+
+  const th = { padding: '10px 2px', textAlign: 'center' };
+  const totTd = { padding: '8px 2px', textAlign: 'center', fontSize: 11, borderTop: '1px solid var(--rule-soft)' };
 
   return (
-    <Card>
-      <CardHead title={`${year} · monthly grid`}
-        right={
-          <div className="row gap-8 items-center">
-            <Btn sz="sm" kind="ghost" onClick={() => setYear(y => String(parseInt(y)-1))}>←</Btn>
-            <span className="serif" style={{fontSize: 15}}>{year}</span>
-            <Btn sz="sm" kind="ghost" onClick={() => setYear(y => String(parseInt(y)+1))}>→</Btn>
-          </div>
-        }/>
-      <div className="card__body" style={{overflowX: 'auto'}}>
-        <div style={{display: 'grid', gridTemplateColumns: '220px 80px repeat(12, 56px)', alignItems: 'center', gap: 0, minWidth: 'fit-content'}}>
-          <div className="up dim" style={{padding: '0 0 10px 0'}}>Tenant</div>
-          <div className="up dim text-r" style={{padding: '0 8px 10px 0'}}>Monthly</div>
-          {months.map((m, i) => (
-            <div key={m} className="up dim text-c" style={{
-              padding: '0 0 10px 0',
-              color: m === todayMonth && year === TODAY().slice(0,4) ? 'var(--blue)' : 'var(--ink-3)',
-              fontWeight: m === todayMonth && year === TODAY().slice(0,4) ? 600 : 500,
-            }}>{monthLabels[i]}</div>
-          ))}
-
-          {tenants.map((t) => (
-            <React.Fragment key={t.id}>
-              <div style={{padding: '12px 0', borderTop: '1px solid var(--rule-soft)'}}>
-                <div style={{fontSize: 13, fontWeight: 500}}>{t.name}</div>
-                <div className="addr-sub" style={{whiteSpace:'nowrap', overflow:'hidden', textOverflow:'ellipsis'}}>{getProperty(t.propertyId)?.address || ''}</div>
-              </div>
-              <div className="mono small text-r" style={{borderTop: '1px solid var(--rule-soft)', padding: '12px 8px 12px 0'}}>{fmtMoney(t.rent)}</div>
-              {months.map((m,i) => {
-                const ledger = map[t.id + '-' + year + '-' + m];
-                const future = year > TODAY().slice(0,4) || (year === TODAY().slice(0,4) && m > todayMonth);
-                const c = ledger ? cell(ledger.status) : (future ? cell(null) : { bg: 'var(--paper-3)', color: 'var(--ink-3)', sym: '·', label: 'No data' });
+    <div style={{display: 'grid', gridTemplateColumns: 'minmax(0, 1fr) 330px', gap: 16, alignItems: 'start'}} className="rg-wrap">
+      <style>{RG_STYLE}</style>
+      <Card>
+        <CardHead title={`${year} · monthly grid`}
+          right={
+            <div className="row gap-12 items-center wrap">
+              <Segmented value={group} onChange={setGroup} options={[
+                { value: 'all', label: `All (${counts.all})` },
+                { value: 'oxford', label: `Oxford Houses (${counts.oxford})` },
+                { value: 'voucher', label: `Voucher (${counts.voucher})` },
+                { value: 'other', label: `Other (${counts.other})` },
+              ]}/>
+              <span className="row gap-6 items-center">
+                <span className="up dim" style={{fontSize: 11}}>Still owed</span>
+                <span className="mono" style={{fontWeight: 700, color: totalOwed ? 'var(--brick)' : 'var(--ink-3)'}}>{fmtMoney(totalOwed)}</span>
+              </span>
+              <span className="row gap-4 items-center">
+                <Btn sz="sm" kind="ghost" onClick={() => { setYear(y => String(parseInt(y, 10) - 1)); setSel(null); }}>←</Btn>
+                <span className="serif" style={{fontSize: 15}}>{year}</span>
+                <Btn sz="sm" kind="ghost" onClick={() => { setYear(y => String(parseInt(y, 10) + 1)); setSel(null); }}>→</Btn>
+              </span>
+            </div>
+          }/>
+        <div style={{overflowX: 'auto'}}>
+          <table style={{borderCollapse: 'separate', borderSpacing: 0, width: '100%', minWidth: 960}}>
+            <thead>
+              <tr>
+                <th className="up dim" style={{...th, textAlign: 'left', paddingLeft: 14}}>Tenant</th>
+                <th className="up dim" style={th}>Rent</th>
+                {months.map((ym, i) => (
+                  <th key={ym} className="up" style={{...th, color: ym === curYm ? 'var(--blue)' : 'var(--ink-3)', fontWeight: ym === curYm ? 700 : 500}}>{RG_MON[i]}</th>
+                ))}
+                <th className="up dim" style={{...th, textAlign: 'right', paddingRight: 14}}>Owed</th>
+              </tr>
+            </thead>
+            <tbody>
+              {tenants.length === 0 && (
+                <tr><td colSpan={15}><Empty icon="○" title="No tenants here" sub={group === 'all' ? 'No rent was charged in ' + year + '.' : 'No tenants in this group for ' + year + '.'}/></td></tr>
+              )}
+              {tenants.map(t => {
+                const owed = owedFor(t);
+                const p = getProperty(t.propertyId);
                 return (
-                  <div key={m} style={{padding: '8px 4px', borderTop: '1px solid var(--rule-soft)', display: 'flex', justifyContent: 'center'}}>
-                    <div title={c.label || (future ? 'Not yet due' : 'No record')} style={{
-                      width: 44, height: 30,
-                      borderRadius: 4,
-                      background: c.bg,
-                      color: c.color,
-                      border: c.bg === 'transparent' ? '1px dashed var(--rule)' : '1px solid currentColor',
-                      display: 'flex', alignItems: 'center', justifyContent: 'center',
-                      fontSize: 13,
-                      fontWeight: 600,
-                      fontFamily: 'IBM Plex Mono, monospace',
-                    }}>{c.sym}</div>
-                  </div>
+                  <tr key={t.id}>
+                    <td style={{padding: '10px 8px 10px 14px', borderTop: '1px solid var(--rule-soft)', whiteSpace: 'nowrap', maxWidth: 230, overflow: 'hidden', textOverflow: 'ellipsis'}}>
+                      <div style={{fontSize: 13, fontWeight: 500}}>{t.name}{t.status !== 'active' && <span className="dim" style={{fontWeight: 400}}> · moved out</span>}</div>
+                      <div className="addr-sub" style={{overflow: 'hidden', textOverflow: 'ellipsis'}}>{(p && p.address) || ''}</div>
+                    </td>
+                    <td className="mono small" style={{borderTop: '1px solid var(--rule-soft)', textAlign: 'center'}}>{fmtMoney(t.rent)}</td>
+                    {months.map(ym => <td key={ym} style={{padding: '6px 2px', borderTop: '1px solid var(--rule-soft)', textAlign: 'center'}}>{cellFor(t, ym)}</td>)}
+                    <td className="mono" style={{borderTop: '1px solid var(--rule-soft)', textAlign: 'right', paddingRight: 14, fontWeight: owed ? 700 : 400, color: owed ? 'var(--brick)' : 'var(--ink-3)', whiteSpace: 'nowrap'}}>{fmtMoney(owed)}</td>
+                  </tr>
                 );
               })}
-            </React.Fragment>
-          ))}
+              {tenants.length > 0 && (
+                <React.Fragment>
+                  <tr style={{background: 'var(--paper-3)'}}>
+                    <td style={{...totTd, textAlign: 'left', paddingLeft: 14, fontWeight: 600, fontSize: 12}}>Rent collected</td><td style={totTd}></td>
+                    {monthTotals.map((m, i) => <td key={i} style={totTd}>{m && <React.Fragment><div>{fmtMoney(m.got)}</div><div className="dim">of {fmtMoney(m.charged)}</div></React.Fragment>}</td>)}
+                    <td style={{...totTd, textAlign: 'right', paddingRight: 14}}></td>
+                  </tr>
+                  <tr style={{background: 'var(--paper-3)'}}>
+                    <td style={{...totTd, textAlign: 'left', paddingLeft: 14, fontWeight: 600, fontSize: 12}} title="Rental-category charges plus recurring costs (mortgage, taxes, insurance, HOA) — same as the Rental P&L">Expenses</td><td style={totTd}></td>
+                    {monthTotals.map((m, i) => <td key={i} style={{...totTd, color: 'var(--brick)'}}>{m && fmtMoney(m.exp)}</td>)}
+                    <td style={totTd}></td>
+                  </tr>
+                  <tr style={{background: 'var(--paper-3)'}}>
+                    <td style={{...totTd, textAlign: 'left', paddingLeft: 14, fontWeight: 700, fontSize: 12}}>Net</td><td style={totTd}></td>
+                    {monthTotals.map((m, i) => <td key={i} style={{...totTd, fontWeight: 700, color: m && m.net < 0 ? 'var(--brick)' : 'var(--sage)'}}>{m && fmtMoney(m.net)}</td>)}
+                    <td style={totTd}></td>
+                  </tr>
+                </React.Fragment>
+              )}
+            </tbody>
+          </table>
         </div>
-      </div>
-      <div className="card__body" style={{borderTop: '1px solid var(--rule)', padding: '12px 14px'}}>
-        <div className="row gap-12 wrap items-center">
-          <Tag tone="sage">✓ Paid</Tag>
-          <Tag tone="ochre">½ Partial</Tag>
-          <Tag tone="brick">✗ Late</Tag>
-          <Tag tone="solid-brick">! Vacate</Tag>
-          <Tag tone="blue">• Due</Tag>
-          <Tag tone="ghost">· Not yet due</Tag>
-          <div className="grow"/>
-          <span className="small dim">Hover a cell for tenant + month detail</span>
+        <div className="card__body" style={{borderTop: '1px solid var(--rule)', padding: '12px 14px'}}>
+          <div className="row gap-12 wrap items-center">
+            <Tag tone="sage">Paid · date paid</Tag>
+            <Tag tone="ochre">Partly paid · still owed</Tag>
+            <Tag tone="brick">Unpaid · still owed</Tag>
+            <Tag tone="blue">Coming due</Tag>
+            <Tag tone="ghost">— No charge recorded</Tag>
+            <div className="grow"/>
+            <span className="small dim">Click a box for payments, bank transactions and expenses</span>
+          </div>
         </div>
+      </Card>
+
+      <Card style={{position: 'sticky', top: 12}}>
+        {!selTenant ? (
+          <div className="card__body">
+            <Empty icon="☰" title="Pick a month" sub="Click any colored box to see the charge, the payments and bank transactions behind it, and that property's expenses."/>
+          </div>
+        ) : (
+          <RgMonthPanel tenant={selTenant} ym={sel.ym} row={selRow} pnl={pnlFor(getProperty(selTenant.propertyId))}
+            onMarkPaid={onMarkPaid} onNotice={onNotice} onApply={setApplyRow}/>
+        )}
+      </Card>
+
+      {applyRow && typeof ApplyMonthModal === 'function' && <ApplyMonthModal row={applyRow} onClose={() => setApplyRow(null)}/>}
+    </div>
+  );
+}
+
+function RgMonthPanel({ tenant, ym, row, pnl, onMarkPaid, onNotice, onApply }) {
+  const p = getProperty(tenant.propertyId);
+  const pays = row && p ? rgPayments(row, p) : [];
+  const exp = p ? rgExpenses(p, ym, pnl) : { lines: [], carry: 0, carryDetail: [], total: 0 };
+  const charge = row ? (row.charge || 0) : 0;
+  const paid = row ? (row.paid || 0) : 0;
+  const owed = row ? (row.status === 'upcoming' && !(paid > 0) ? charge : rgOwed(row)) : 0;
+  const status = !row ? null : (row.status === 'paid' || row.status === 'overpaid' || (owed <= 0.005 && paid > 0)) ? ['Paid', 'sage'] : row.status === 'upcoming' && !(paid > 0) ? ['Coming due', 'blue'] : owed <= 0.005 ? ['No charge', 'ghost'] : paid > 0 ? ['Partly paid', 'ochre'] : ['Unpaid', 'brick'];
+  const net = paid - exp.total;
+  const linkedPaid = pays.reduce((a, x) => a + x.amt, 0);
+  const sec = { padding: '12px 14px', borderTop: '1px solid var(--rule-soft)' };
+  const line = { display: 'flex', justifyContent: 'space-between', gap: 10, padding: '4px 0' };
+  const item = { display: 'flex', justifyContent: 'space-between', gap: 8, padding: '8px 0', borderTop: '1px dashed var(--rule-soft)', fontSize: 13 };
+  const allTxIds = [...new Set(pays.map(x => x.tx.id).concat(exp.lines.map(x => x.txId)))];
+
+  return (
+    <div>
+      <div className="card__head" style={{display: 'block'}}>
+        <div className="up dim" style={{fontSize: 11}}>{rgMonthName(ym)}</div>
+        <h3 style={{margin: '2px 0 0'}}>{tenant.name}</h3>
+        <div className="addr-sub">{(p && p.address) || ''}</div>
       </div>
-    </Card>
+
+      {!row ? (
+        <div style={sec}><div className="small dim">No rent charge was recorded for this month.</div></div>
+      ) : (
+        <div style={{...sec, borderTop: 0}}>
+          <Tag tone={status[1]}>{status[0]}</Tag>
+          <div style={{...line, marginTop: 10}}><span>Rent charged</span><span className="mono">{fmtMoney(charge)}</span></div>
+          {lateFeeFor(row) > 0 && <div style={line}><span>Late fee</span><span className="mono">{fmtMoney(lateFeeFor(row))}</span></div>}
+          <div style={line}><span>Paid so far</span><span className="mono">{fmtMoney(paid)}</span></div>
+          <div style={{...line, borderTop: '1px solid var(--rule-soft)', marginTop: 4, paddingTop: 8, alignItems: 'baseline'}}>
+            <b>Still owed</b>
+            <span className="mono" style={{fontSize: 24, fontWeight: 500, color: owed && status[1] !== 'blue' ? 'var(--brick)' : 'var(--ink)'}}>{fmtMoney(owed)}</span>
+          </div>
+        </div>
+      )}
+
+      <div style={sec}>
+        <div className="up dim" style={{fontSize: 11, marginBottom: 2}}>Payments and bank transactions</div>
+        {pays.length === 0 && !(paid > 0) && <div className="small dim" style={{padding: '6px 0'}}>No payments matched to this month yet.</div>}
+        {pays.map(x => {
+          const others = x.alloc.filter(a => a.ym !== ym);
+          return (
+            <div key={x.tx.id + '-' + x.slice} style={item}>
+              <div style={{minWidth: 0}}>
+                <div>{rgShortDate(x.tx.date)} <span className="dim" style={{fontSize: 11}}>· bank deposit</span></div>
+                <div className="tiny dim" style={{overflowWrap: 'anywhere'}}>{x.tx.desc || x.tx.payee || ''}</div>
+                {x.bankYm !== ym && <div className="tiny" style={{color: 'var(--blue)'}}>Received in {rgMonthName(x.bankYm)}, counted here</div>}
+                {others.length > 0 && <div className="tiny" style={{color: 'var(--blue)'}}>Part of a {fmtMoney(x.total)} payment · also counted in {others.map(a => rgMonthName(a.ym)).join(', ')}</div>}
+                <button onClick={() => onApply({ txId: x.tx.id, slice: x.slice, total: x.total, date: x.tx.date, desc: x.tx.desc || x.tx.payee || '' })}
+                  style={{background: 'none', border: 'none', padding: 0, marginTop: 3, color: 'var(--blue)', font: 'inherit', fontSize: 11, cursor: 'pointer'}}>Move or split across months</button>
+              </div>
+              <div className="mono" style={{whiteSpace: 'nowrap', color: 'var(--sage)'}}>+{fmtMoney(x.amt)}</div>
+            </div>
+          );
+        })}
+        {paid > linkedPaid + 0.005 && (
+          <div style={item}>
+            <div><div>Recorded by hand</div><div className="tiny dim">{row && row.paidOn ? 'Marked paid ' + rgShortDate(row.paidOn) : 'No bank transaction linked'}</div></div>
+            <div className="mono" style={{color: 'var(--sage)'}}>+{fmtMoney(paid - linkedPaid)}</div>
+          </div>
+        )}
+      </div>
+
+      <div style={sec}>
+        <div className="up dim" style={{fontSize: 11, marginBottom: 2}}>Expenses this month · this property</div>
+        {exp.carry > 0 && (
+          <div style={item}>
+            <div><div>Recurring costs</div><div className="tiny dim">{exp.carryDetail.join(', ') || 'Mortgage, taxes, insurance'}</div></div>
+            <div className="mono" style={{color: 'var(--brick)'}}>{fmtMoney(exp.carry)}</div>
+          </div>
+        )}
+        {exp.lines.map(x => (
+          <div key={x.id} style={item}>
+            <div style={{minWidth: 0}}>
+              <div>{x.category || 'Expense'}</div>
+              <div className="tiny dim" style={{overflowWrap: 'anywhere'}}>{rgShortDate(x.date)} · {x.desc || x.payee || ''}</div>
+              {x.moved && <div className="tiny" style={{color: 'var(--blue)'}}>Paid in {rgMonthName(x.bankYm)}, counted here</div>}
+              <button onClick={() => onApply({ txId: x.txId, slice: x.slice, total: x.total, date: x.date, desc: x.desc || x.payee || '' })}
+                style={{background: 'none', border: 'none', padding: 0, marginTop: 3, color: 'var(--blue)', font: 'inherit', fontSize: 11, cursor: 'pointer'}}>Move or split across months</button>
+            </div>
+            <div className="mono" style={{whiteSpace: 'nowrap', color: 'var(--brick)'}}>{fmtMoney(-x.amount)}</div>
+          </div>
+        ))}
+        {exp.total === 0 && <div className="small dim" style={{padding: '6px 0'}}>No expenses recorded for this month.</div>}
+        <div style={{...line, borderTop: '1px solid var(--rule-soft)', marginTop: 4, paddingTop: 8}}><span>Total expenses</span><span className="mono" style={{color: 'var(--brick)'}}>{fmtMoney(exp.total)}</span></div>
+        <div style={line}><b>Net for the month</b><span className="mono" style={{fontWeight: 700, color: net < 0 ? 'var(--brick)' : 'var(--sage)'}}>{fmtMoney(net)}</span></div>
+      </div>
+
+      <div style={{...sec, display: 'flex', gap: 8, flexWrap: 'wrap'}}>
+        {row && owed > 0 && status[1] !== 'blue' && <Btn sz="sm" kind="primary" onClick={() => onMarkPaid && onMarkPaid(row)}>Mark paid</Btn>}
+        {row && owed > 0 && status[1] === 'brick' && <Btn sz="sm" kind="danger" onClick={() => onNotice && onNotice(row)}>Send notice</Btn>}
+        <Btn sz="sm" kind="ghost" onClick={() => rgOpenTransactions(p ? rgPropertyTxIds(p, ym) : allTxIds, (p ? p.address : tenant.name) + ' · ' + rgMonthName(ym))}>View in Transactions →</Btn>
+        {p && <Btn sz="sm" kind="ghost" onClick={() => nav('/property/' + p.id + '/tenancy')}>Open property</Btn>}
+      </div>
+    </div>
+  );
+}
+
+// ────── D: Not rented yet ──────
+// Rental properties with no active tenant: how long each has sat empty, the rent it
+// last brought in, the rent missed since, and what it costs to carry this month.
+function rgVacantRentals() {
+  const s = Store.state;
+  const today = TODAY();
+  const curYm = today.slice(0, 7);
+  const activeProps = new Set((s.tenants || []).filter(t => t.status === 'active').map(t => t.propertyId));
+  return (s.properties || []).filter(p => {
+    if (['I', 'J'].includes(p.statusCode)) return false;
+    if (activeProps.has(p.id)) return false;
+    const ty = String(p.type || '').toLowerCase();
+    return ty === 'rental' || ty === '1031' || ty === '1031 replacement' || p.statusCode === 'K' || p.statusCode === 'D';
+  }).map(p => {
+    const past = (s.tenants || []).filter(t => t.propertyId === p.id);
+    const lastOut = past.map(t => t.moveOut).filter(Boolean).sort().pop() || null;
+    const lastTenant = past.slice().sort((a, b) => String(a.moveOut || a.moveIn || '').localeCompare(String(b.moveOut || b.moveIn || ''))).pop() || null;
+    const stageAt = (p.stageHistory && p.stageHistory.length) ? String(p.stageHistory[p.stageHistory.length - 1].at || '').slice(0, 10) : null;
+    const since = lastOut || stageAt || p.purchaseDate || null;
+    const days = since ? Math.max(0, daysBetween(since, today)) : null;
+    const lastRent = lastTenant ? (lastTenant.rent || 0) : 0;
+    const ready = p.statusCode === 'D' || p.statusCode === 'K';
+    let pnl = null; try { pnl = typeof pnlPropertyYear === 'function' ? pnlPropertyYear(p, parseInt(curYm.slice(0, 4), 10)) : null; } catch (e) {}
+    const exp = rgExpenses(p, curYm, pnl);
+    return {
+      p, since, days, lastRent, ready, exp,
+      missed: ready && lastRent && days ? Math.round(lastRent * days / 30) : 0,
+      group: ready ? 'ready' : (['A', 'B', 'C'].includes(p.statusCode) ? 'rehab' : 'other'),
+    };
+  }).sort((a, b) => (b.days || 0) - (a.days || 0));
+}
+
+function VacantRentalsView() {
+  const store = useStore();
+  const curYm = TODAY().slice(0, 7);
+  const [filter, setFilter] = useState('all');
+  const [selId, setSelId] = useState(null);
+  const all = rgVacantRentals();
+  const list = filter === 'all' ? all : all.filter(v => v.group === filter);
+  const sel = all.find(v => v.p.id === selId) || null;
+  const cnt = k => all.filter(v => v.group === k).length;
+  const tot = {
+    missed: all.reduce((a, v) => a + v.missed, 0),
+    cost: all.reduce((a, v) => a + v.exp.total, 0),
+    rent: all.reduce((a, v) => a + v.lastRent, 0),
+  };
+  const td = { padding: '12px 8px', borderTop: '1px solid var(--rule-soft)', fontSize: 13, textAlign: 'left' };
+  const num = { ...td, textAlign: 'right', fontFamily: 'IBM Plex Mono, monospace', paddingRight: 14 };
+  const toneFor = v => v.group === 'ready' ? 'sage' : v.group === 'rehab' ? 'ochre' : 'blue';
+  const sec = { padding: '12px 14px', borderTop: '1px solid var(--rule-soft)' };
+  const line = { display: 'flex', justifyContent: 'space-between', gap: 10, padding: '4px 0' };
+
+  return (
+    <div style={{display: 'grid', gridTemplateColumns: 'minmax(0, 1fr) 330px', gap: 16, alignItems: 'start'}} className="rg-wrap">
+      <style>{RG_STYLE}</style>
+      <Card>
+        <CardHead title="Rentals without a tenant" right={
+          <Segmented value={filter} onChange={setFilter} options={[
+            { value: 'all', label: `All (${all.length})` },
+            { value: 'ready', label: `Ready to rent (${cnt('ready')})` },
+            { value: 'rehab', label: `In rehab (${cnt('rehab')})` },
+            { value: 'other', label: `Other (${cnt('other')})` },
+          ]}/>
+        }/>
+        <div className="row" style={{padding: '4px 0', borderBottom: '1px solid var(--rule)'}}>
+          <div className="stat grow"><div className="stat__label">Empty rentals</div><div className="stat__value">{all.length}</div></div>
+          <div className="stat stat--brick grow"><div className="stat__label">Rent missed so far</div><div className="stat__value">{fmtMoney(tot.missed)}</div><div className="stat__sub">ready-to-rent homes, at their last rent</div></div>
+          <div className="stat grow"><div className="stat__label">Costs · {RG_MON_LONG[parseInt(curYm.slice(5), 10) - 1]}</div><div className="stat__value">{fmtMoney(tot.cost)}</div><div className="stat__sub">carrying them empty</div></div>
+          <div className="stat grow"><div className="stat__label">Rent once leased</div><div className="stat__value" style={{color: 'var(--sage)'}}>{fmtMoney(tot.rent)}</div><div className="stat__sub">per month, at last rent</div></div>
+        </div>
+        <div style={{overflowX: 'auto'}}>
+          <table style={{borderCollapse: 'separate', borderSpacing: 0, width: '100%', minWidth: 760}}>
+            <thead>
+              <tr>
+                <th className="up dim" style={{padding: '10px 8px 10px 14px', textAlign: 'left'}}>Property</th>
+                <th className="up dim" style={{padding: '10px 8px', textAlign: 'left'}}>Status</th>
+                <th className="up dim" style={{padding: '10px 14px 10px 8px', textAlign: 'right'}}>Empty for</th>
+                <th className="up dim" style={{padding: '10px 14px 10px 8px', textAlign: 'right'}}>Last rent</th>
+                <th className="up dim" style={{padding: '10px 14px 10px 8px', textAlign: 'right'}}>Rent missed</th>
+                <th className="up dim" style={{padding: '10px 14px 10px 8px', textAlign: 'right'}}>Costs this month</th>
+              </tr>
+            </thead>
+            <tbody>
+              {list.length === 0 && <tr><td colSpan={6}><Empty icon="✓" title="Every rental has a tenant" sub="Nothing in this group is sitting empty."/></td></tr>}
+              {list.map(v => (
+                <tr key={v.p.id} onClick={() => setSelId(v.p.id)} style={{cursor: 'pointer', background: selId === v.p.id ? 'var(--blue-tint)' : undefined}}>
+                  <td style={{...td, paddingLeft: 14}}><div style={{fontWeight: 500}}>{v.p.address}</div><div className="addr-sub">{v.p.city || ''}</div></td>
+                  <td style={td}><Tag tone={toneFor(v)}>{STATUS_LABEL[v.p.statusCode] || v.p.statusCode || '—'}</Tag></td>
+                  <td style={num}>{v.days != null ? v.days + ' days' : '—'}</td>
+                  <td style={num}>{v.lastRent ? fmtMoney(v.lastRent) : '—'}</td>
+                  <td style={{...num, color: v.missed ? 'var(--brick)' : 'var(--ink-3)'}}>{v.missed ? fmtMoney(v.missed) : '—'}</td>
+                  <td style={num}>{fmtMoney(v.exp.total)}</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      </Card>
+
+      <Card style={{position: 'sticky', top: 12}}>
+        {!sel ? (
+          <div className="card__body"><Empty icon="⌂" title="Pick a property" sub="Click a row to see how long it has been empty and what it costs this month."/></div>
+        ) : (
+          <div>
+            <div className="card__head" style={{display: 'block'}}>
+              <div className="up dim" style={{fontSize: 11}}>Not rented yet</div>
+              <h3 style={{margin: '2px 0 0'}}>{sel.p.address}</h3>
+              <div className="addr-sub">{sel.p.city || ''}</div>
+            </div>
+            <div style={{...sec, borderTop: 0}}>
+              <Tag tone={toneFor(sel)}>{STATUS_LABEL[sel.p.statusCode] || sel.p.statusCode}</Tag>
+              <div style={{...line, marginTop: 10}}><span>Empty since</span><span>{sel.since ? fmtDate(sel.since) + ' · ' + sel.days + ' days' : '—'}</span></div>
+              <div style={line}><span>Last rent</span><span className="mono">{sel.lastRent ? fmtMoney(sel.lastRent) + '/mo' : '—'}</span></div>
+              <div style={{...line, borderTop: '1px solid var(--rule-soft)', marginTop: 4, paddingTop: 8, alignItems: 'baseline'}}>
+                <b>Rent missed so far</b>
+                <span className="mono" style={{fontSize: 24, fontWeight: 500, color: sel.missed ? 'var(--brick)' : 'var(--ink-3)'}}>{sel.missed ? fmtMoney(sel.missed) : '—'}</span>
+              </div>
+              {!sel.ready && <div className="tiny dim">Rent missed only counts once a home is ready to rent.</div>}
+            </div>
+            <div style={sec}>
+              <div className="up dim" style={{fontSize: 11, marginBottom: 2}}>Expenses · {rgMonthName(curYm)}</div>
+              {sel.exp.carry > 0 && <div style={{...line, fontSize: 13}}><span>Recurring costs <span className="tiny dim">{sel.exp.carryDetail.join(', ')}</span></span><span className="mono" style={{color: 'var(--brick)'}}>{fmtMoney(sel.exp.carry)}</span></div>}
+              {sel.exp.lines.map(x => (
+                <div key={x.id} style={{...line, fontSize: 13}}><span style={{minWidth: 0}}>{x.category}<div className="tiny dim">{rgShortDate(x.date)} · {x.desc || x.payee || ''}</div></span><span className="mono" style={{color: 'var(--brick)', whiteSpace: 'nowrap'}}>{fmtMoney(-x.amount)}</span></div>
+              ))}
+              {sel.exp.total === 0 && <div className="small dim" style={{padding: '6px 0'}}>No expenses recorded this month.</div>}
+              <div style={{...line, borderTop: '1px solid var(--rule-soft)', marginTop: 4, paddingTop: 8}}><b>Cost of sitting empty</b><span className="mono" style={{fontWeight: 700, color: 'var(--brick)'}}>{fmtMoney(sel.exp.total)}</span></div>
+            </div>
+            <div style={{...sec, display: 'flex', gap: 8, flexWrap: 'wrap'}}>
+              <Btn sz="sm" kind="primary" onClick={() => nav('/property/' + sel.p.id + '/tenancy')}>Add tenant</Btn>
+              <Btn sz="sm" kind="ghost" onClick={() => nav('/property/' + sel.p.id)}>Open property</Btn>
+              <Btn sz="sm" kind="ghost" onClick={() => rgOpenTransactions(rgPropertyTxIds(sel.p, curYm), sel.p.address + ' · ' + rgMonthName(curYm))}>View in Transactions →</Btn>
+            </div>
+          </div>
+        )}
+      </Card>
+    </div>
   );
 }
 
