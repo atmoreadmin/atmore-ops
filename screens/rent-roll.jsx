@@ -696,6 +696,15 @@ function RgMonthPanel({ tenant, ym, row, pnl, onMarkPaid, onNotice, onApply }) {
   const fullRent = row ? (row.originalCharge != null ? row.originalCharge : charge) : 0;
   const [editAmt, setEditAmt] = useState(null);   // { charge, tenant, pha } while editing
   const lateFee = row ? lateFeeFor(row) : 0;
+  // Rent counted in this month for this address (what the Rental P&L shows) that is not
+  // matched to this tenant yet — e.g. a payment moved here from another month, or one
+  // the auto-match skipped because two tenants are active on the same address.
+  const linkedSet = new Set(pays.map(x => x.tx.id));
+  const otherRows = (Store.state.rentLedger || []).filter(x => x.propertyId === tenant.propertyId && (x.month || '').slice(0, 7) === ym && x.id !== (row && row.id));
+  const usedBy = id => { const o = otherRows.find(x => (x.linkedTxIds || []).includes(id) || x.linkedTxId === id); return o ? getTenant(o.tenantId) : null; };
+  const unlinked = row && p ? (Store.state.transactions || []).map(tx => ({ tx, amt: txRentAmtForMonth(tx, rgTaggedTo(p), ym) }))
+    .filter(x => x.amt > 0 && !linkedSet.has(x.tx.id)).map(x => ({ ...x, other: usedBy(x.tx.id) })) : [];
+  const otherActive = (Store.state.tenants || []).filter(x => x.propertyId === tenant.propertyId && x.status === 'active' && x.id !== tenant.id);
   const net = paid - exp.total;
   const linkedPaid = pays.reduce((a, x) => a + x.amt, 0);
   const sec = { padding: '12px 14px', borderTop: '1px solid var(--rule-soft)' };
@@ -810,6 +819,26 @@ function RgMonthPanel({ tenant, ym, row, pnl, onMarkPaid, onNotice, onApply }) {
             </div>
           );
         })}
+        {unlinked.length > 0 && (
+          <div style={{background: 'var(--ochre-soft)', borderRadius: 6, padding: '8px 10px', margin: '8px 0', fontSize: 12}}>
+            <div style={{fontWeight: 600, marginBottom: 4}}>Rent counted in this month but not matched to {tenant.name}</div>
+            {unlinked.map(x => (
+              <div key={x.tx.id} style={{display: 'flex', justifyContent: 'space-between', gap: 8, padding: '6px 0', borderTop: '1px dashed #d9b780'}}>
+                <div style={{minWidth: 0}}>
+                  <div>{rgShortDate(x.tx.date)} · <span style={{overflowWrap: 'anywhere'}}>{x.tx.desc || x.tx.payee || ''}</span></div>
+                  {(x.tx.date || '').slice(0, 7) !== ym && <div className="tiny" style={{color: 'var(--blue)'}}>Moved here from {rgMonthName((x.tx.date || '').slice(0, 7))}</div>}
+                  {x.other && <div className="tiny dim">Already counted for {x.other.name}</div>}
+                  <div className="row gap-12">
+                    <button onClick={() => { linkLedgerToTransaction(row.id, x.tx.id); reconcileRentAcrossMonths(); }} style={RG_LINK}>Count toward this month</button>
+                    <button onClick={() => rgOpenTransactions([x.tx.id], 'Payment ' + rgShortDate(x.tx.date) + ' · ' + ((p && p.address) || ''))} style={RG_LINK}>Open transaction</button>
+                  </div>
+                </div>
+                <div className="mono" style={{whiteSpace: 'nowrap'}}>+{fmtMoney(x.amt)}</div>
+              </div>
+            ))}
+            {otherActive.length > 0 && <div className="tiny" style={{marginTop: 4}}>Also active at this address: {otherActive.map(o => o.name).join(', ')}. If they moved out, mark them moved out so payments match automatically.</div>}
+          </div>
+        )}
         {paid > linkedPaid + 0.005 && (
           <div style={item}>
             <div><div>Recorded by hand</div><div className="tiny dim">{row && row.paidOn ? 'Marked paid ' + rgShortDate(row.paidOn) : 'No bank transaction linked'}</div></div>
