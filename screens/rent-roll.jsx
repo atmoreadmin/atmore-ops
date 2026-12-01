@@ -395,6 +395,8 @@ function rgExpenses(p, ym, pnlYear) {
     lines,
     carry: m ? (m.carry || 0) : 0,
     carryDetail: m ? (m.carryDetail || []) : [],
+    escrowSkipped: m ? (m.escrowSkipped || []) : [],
+    owned: m ? !!m.owned : false,
     total: lines.reduce((a, x) => a - x.amount, 0) + (m ? (m.carry || 0) : 0),
   };
 }
@@ -408,6 +410,55 @@ function rgPropertyTxIds(p, ym) {
     const onProp = (t.splits && t.splits.length) ? t.splits.some(sp => tagged(sp.project)) : tagged(t.project);
     return onProp && txAppliedMonths(t).has(ym);
   }).map(t => t.id);
+}
+
+// The property's recurring costs (mortgage, HOA, taxes, insurance) for one month.
+// Click to see each one and why it does or doesn't count; "Edit" opens the same
+// editor the Rental P&L uses, which saves to the property itself.
+function RgRecurring({ p, ym, exp, rowStyle }) {
+  const [open, setOpen] = useState(false);
+  const [editing, setEditing] = useState(false);
+  if (!p) return null;
+  const c = typeof pnlCarryingFor === 'function' ? pnlCarryingFor(p, ym) : {};
+  const types = typeof PNL_CARRY_TYPES !== 'undefined' ? PNL_CARRY_TYPES : [];
+  const set = types.filter(t => (Number(c[t.key]) || 0) > 0);
+  const note = t => exp.carryDetail.includes(t.label) ? null
+    : exp.escrowSkipped.includes(t.label) ? 'Paid inside the mortgage (escrow), not counted twice'
+    : !exp.owned ? 'Not counted: the property was not owned this month'
+    : 'Not counted: the actual charge this month is listed below';
+  return (
+    <React.Fragment>
+      <div style={rowStyle}>
+        <button onClick={() => setOpen(o => !o)} style={{background: 'none', border: 'none', padding: 0, textAlign: 'left', font: 'inherit', cursor: 'pointer', color: 'inherit', minWidth: 0}}>
+          <div>{open ? '▾' : '▸'} Recurring costs</div>
+          <div className="tiny dim">{set.length ? (exp.carryDetail.join(', ') || 'None counted this month') : 'Not set up for this property'}</div>
+        </button>
+        <div className="mono" style={{color: exp.carry ? 'var(--brick)' : 'var(--ink-3)', whiteSpace: 'nowrap'}}>{fmtMoney(exp.carry)}</div>
+      </div>
+      {open && (
+        <div style={{background: 'var(--paper-3)', borderRadius: 6, padding: '8px 10px', margin: '0 0 8px', fontSize: 12}}>
+          {set.length === 0 && <div className="dim">No mortgage, HOA, taxes or insurance saved on this property yet.</div>}
+          {set.map(t => {
+            const n = note(t);
+            return (
+              <div key={t.key} style={{display: 'flex', justifyContent: 'space-between', gap: 8, padding: '4px 0'}}>
+                <div style={{minWidth: 0}}>
+                  <div style={{color: n ? 'var(--ink-3)' : 'var(--ink)'}}>{t.label}</div>
+                  {n && <div className="tiny dim">{n}</div>}
+                </div>
+                <div className="mono" style={{whiteSpace: 'nowrap', color: n ? 'var(--ink-3)' : 'var(--brick)', textDecoration: n ? 'line-through' : 'none'}}>{fmtMoney(Number(c[t.key]) || 0)}/mo</div>
+              </div>
+            );
+          })}
+          <div className="row gap-8 items-center" style={{marginTop: 6}}>
+            <Btn sz="sm" onClick={() => setEditing(true)}>{set.length ? 'Edit recurring costs' : 'Set up recurring costs'}</Btn>
+            <span className="tiny dim">Saved on the property · also used by the Rental P&L</span>
+          </div>
+        </div>
+      )}
+      {editing && typeof CarryingEditor === 'function' && <CarryingEditor p={p} onClose={() => setEditing(false)}/>}
+    </React.Fragment>
+  );
 }
 
 const RG_CELL = {
@@ -673,8 +724,10 @@ function RgMonthPanel({ tenant, ym, row, pnl, onMarkPaid, onNotice, onApply }) {
                 <div className="tiny dim" style={{overflowWrap: 'anywhere'}}>{x.tx.desc || x.tx.payee || ''}</div>
                 {x.bankYm !== ym && <div className="tiny" style={{color: 'var(--blue)'}}>Received in {rgMonthName(x.bankYm)}, counted here</div>}
                 {others.length > 0 && <div className="tiny" style={{color: 'var(--blue)'}}>Part of a {fmtMoney(x.total)} payment · also counted in {others.map(a => rgMonthName(a.ym)).join(', ')}</div>}
-                <button onClick={() => onApply({ txId: x.tx.id, slice: x.slice, total: x.total, date: x.tx.date, desc: x.tx.desc || x.tx.payee || '' })}
-                  style={{background: 'none', border: 'none', padding: 0, marginTop: 3, color: 'var(--blue)', font: 'inherit', fontSize: 11, cursor: 'pointer'}}>Move or split across months</button>
+                <div className="row gap-12">
+                  <button onClick={() => rgOpenTransactions([x.tx.id], 'Payment ' + rgShortDate(x.tx.date) + ' · ' + tenant.name)} style={{background: 'none', border: 'none', padding: 0, marginTop: 3, color: 'var(--blue)', font: 'inherit', fontSize: 11, cursor: 'pointer'}}>Open transaction</button>
+                  <button onClick={() => onApply({ txId: x.tx.id, slice: x.slice, total: x.total, date: x.tx.date, desc: x.tx.desc || x.tx.payee || '' })} style={{background: 'none', border: 'none', padding: 0, marginTop: 3, color: 'var(--blue)', font: 'inherit', fontSize: 11, cursor: 'pointer'}}>Move or split across months</button>
+                </div>
               </div>
               <div className="mono" style={{whiteSpace: 'nowrap', color: 'var(--sage)'}}>+{fmtMoney(x.amt)}</div>
             </div>
@@ -690,25 +743,22 @@ function RgMonthPanel({ tenant, ym, row, pnl, onMarkPaid, onNotice, onApply }) {
 
       <div style={sec}>
         <div className="up dim" style={{fontSize: 11, marginBottom: 2}}>Expenses this month · this property</div>
-        {exp.carry > 0 && (
-          <div style={item}>
-            <div><div>Recurring costs</div><div className="tiny dim">{exp.carryDetail.join(', ') || 'Mortgage, taxes, insurance'}</div></div>
-            <div className="mono" style={{color: 'var(--brick)'}}>{fmtMoney(exp.carry)}</div>
-          </div>
-        )}
+        <RgRecurring p={p} ym={ym} exp={exp} rowStyle={item}/>
         {exp.lines.map(x => (
           <div key={x.id} style={item}>
             <div style={{minWidth: 0}}>
               <div>{x.category || 'Expense'}</div>
               <div className="tiny dim" style={{overflowWrap: 'anywhere'}}>{rgShortDate(x.date)} · {x.desc || x.payee || ''}</div>
               {x.moved && <div className="tiny" style={{color: 'var(--blue)'}}>Paid in {rgMonthName(x.bankYm)}, counted here</div>}
-              <button onClick={() => onApply({ txId: x.txId, slice: x.slice, total: x.total, date: x.date, desc: x.desc || x.payee || '' })}
-                style={{background: 'none', border: 'none', padding: 0, marginTop: 3, color: 'var(--blue)', font: 'inherit', fontSize: 11, cursor: 'pointer'}}>Move or split across months</button>
+              <div className="row gap-12">
+                <button onClick={() => rgOpenTransactions([x.txId], (x.category || 'Expense') + ' ' + rgShortDate(x.date) + ' · ' + ((p && p.address) || ''))} style={{background: 'none', border: 'none', padding: 0, marginTop: 3, color: 'var(--blue)', font: 'inherit', fontSize: 11, cursor: 'pointer'}}>Open transaction</button>
+                <button onClick={() => onApply({ txId: x.txId, slice: x.slice, total: x.total, date: x.date, desc: x.desc || x.payee || '' })} style={{background: 'none', border: 'none', padding: 0, marginTop: 3, color: 'var(--blue)', font: 'inherit', fontSize: 11, cursor: 'pointer'}}>Move or split across months</button>
+              </div>
             </div>
             <div className="mono" style={{whiteSpace: 'nowrap', color: 'var(--brick)'}}>{fmtMoney(-x.amount)}</div>
           </div>
         ))}
-        {exp.total === 0 && <div className="small dim" style={{padding: '6px 0'}}>No expenses recorded for this month.</div>}
+        {exp.lines.length === 0 && <div className="small dim" style={{padding: '6px 0'}}>No other expenses this month.</div>}
         <div style={{...line, borderTop: '1px solid var(--rule-soft)', marginTop: 4, paddingTop: 8}}><span>Total expenses</span><span className="mono" style={{color: 'var(--brick)'}}>{fmtMoney(exp.total)}</span></div>
         <div style={line}><b>Net for the month</b><span className="mono" style={{fontWeight: 700, color: net < 0 ? 'var(--brick)' : 'var(--sage)'}}>{fmtMoney(net)}</span></div>
       </div>
@@ -844,11 +894,11 @@ function VacantRentalsView() {
             </div>
             <div style={sec}>
               <div className="up dim" style={{fontSize: 11, marginBottom: 2}}>Expenses · {rgMonthName(curYm)}</div>
-              {sel.exp.carry > 0 && <div style={{...line, fontSize: 13}}><span>Recurring costs <span className="tiny dim">{sel.exp.carryDetail.join(', ')}</span></span><span className="mono" style={{color: 'var(--brick)'}}>{fmtMoney(sel.exp.carry)}</span></div>}
+              <RgRecurring p={sel.p} ym={curYm} exp={sel.exp} rowStyle={{...line, fontSize: 13}}/>
               {sel.exp.lines.map(x => (
-                <div key={x.id} style={{...line, fontSize: 13}}><span style={{minWidth: 0}}>{x.category}<div className="tiny dim">{rgShortDate(x.date)} · {x.desc || x.payee || ''}</div></span><span className="mono" style={{color: 'var(--brick)', whiteSpace: 'nowrap'}}>{fmtMoney(-x.amount)}</span></div>
+                <div key={x.id} style={{...line, fontSize: 13}}><span style={{minWidth: 0}}>{x.category}<div className="tiny dim">{rgShortDate(x.date)} · {x.desc || x.payee || ''}</div><button onClick={() => rgOpenTransactions([x.txId], (x.category || 'Expense') + ' ' + rgShortDate(x.date) + ' · ' + sel.p.address)} style={{background: 'none', border: 'none', padding: 0, marginTop: 3, color: 'var(--blue)', font: 'inherit', fontSize: 11, cursor: 'pointer'}}>Open transaction</button></span><span className="mono" style={{color: 'var(--brick)', whiteSpace: 'nowrap'}}>{fmtMoney(-x.amount)}</span></div>
               ))}
-              {sel.exp.total === 0 && <div className="small dim" style={{padding: '6px 0'}}>No expenses recorded this month.</div>}
+              {sel.exp.lines.length === 0 && <div className="small dim" style={{padding: '6px 0'}}>No other expenses this month.</div>}
               <div style={{...line, borderTop: '1px solid var(--rule-soft)', marginTop: 4, paddingTop: 8}}><b>Cost of sitting empty</b><span className="mono" style={{fontWeight: 700, color: 'var(--brick)'}}>{fmtMoney(sel.exp.total)}</span></div>
             </div>
             <div style={{...sec, display: 'flex', gap: 8, flexWrap: 'wrap'}}>
