@@ -1643,7 +1643,13 @@ function syncLinkedRentAmounts() {
       sum += amt;
       if (!lastDate || tx.date > lastDate) lastDate = tx.date;
     }
-    if (!anyTx) continue;
+    if (!anyTx) {
+      // Every link points at money that isn't rent for this month (e.g. a security
+      // deposit that used to count). Clear the links so the month reads as unpaid
+      // and can match the real payment — unless an amount was entered by hand.
+      if (r.manualPaidAmt == null && (r.paid || 0) > 0) fixes.push({ id: r.id, paid: 0, status: rentStatusFor(r.month, s.today), paidOn: null, unlink: true });
+      continue;
+    }
     // Show exactly what was collected — no cap at the charge; over-collection is flagged.
     // A hand-entered amount acts as a floor: matching a transaction can only raise the
     // figure, never quietly overwrite what was recorded manually (Unmark clears it).
@@ -1653,7 +1659,7 @@ function syncLinkedRentAmounts() {
   }
   if (fixes.length === 0) return;
   Store.update(st => {
-    fixes.forEach(f => { const r = st.rentLedger.find(x => x.id === f.id); if (r) { r.paid = f.paid; r.status = f.status; r.paidOn = f.paidOn; } });
+    fixes.forEach(f => { const r = st.rentLedger.find(x => x.id === f.id); if (r) { r.paid = f.paid; r.status = f.status; r.paidOn = f.paidOn; if (f.unlink) { r.linkedTxIds = []; r.linkedTxId = null; } } });
   });
 }
 
@@ -1842,13 +1848,19 @@ function txAppliedMonths(tx) {
   return out;
 }
 // Rent amount from tx that lands on one property in one applied month.
+// Rent only: a security deposit is held for the tenant, not rent ("Rental Security
+// Deposit" matched /rent/ and was being counted as a month's payment), and anything
+// excluded from the Rental P&L by hand is left out here too, so both pages agree.
+function isRentPaymentCat(cat, exFlag) {
+  return /rent/i.test(cat || '') && !/security\s*deposit/i.test(cat || '') && exFlag !== true;
+}
 function txRentAmtForMonth(tx, taggedToProp, month) {
   const inMo = (amt, ap) => txMonthAlloc(amt, tx.date, ap).filter(a => a.ym === month).reduce((s, a) => s + a.amount, 0);
   if (tx.splits && tx.splits.length) {
-    return tx.splits.filter(sp => taggedToProp(sp.project) && /rent/i.test(sp.category || tx.category || '') && sp.amount > 0)
+    return tx.splits.filter(sp => taggedToProp(sp.project) && isRentPaymentCat(sp.category || tx.category || '', sp.pnlExclude) && sp.amount > 0)
       .reduce((a, sp) => a + Math.max(0, inMo(sp.amount, sp.applyMonths)), 0);
   }
-  if (tx.amount > 0 && taggedToProp(tx.project) && /rent/i.test(tx.category || '')) return Math.max(0, inMo(tx.amount, tx.applyMonths));
+  if (tx.amount > 0 && taggedToProp(tx.project) && isRentPaymentCat(tx.category, tx.pnlExclude)) return Math.max(0, inMo(tx.amount, tx.applyMonths));
   return 0;
 }
 // items: [{ txId, slice (index|null), months: [{ym, amount}] | null }] — one batched update.
