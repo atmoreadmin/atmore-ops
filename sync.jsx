@@ -115,7 +115,7 @@ function serializeForSheet(state) {
         if (v == null) { out[c.key] = null; continue; }
         if (c.type === 'array' && Array.isArray(v)) out[c.key] = v;
         else if (c.key === 'linkedTxIds') out[c.key] = Array.isArray(v) ? v.join(',') : (v || '');
-        else if (c.type === 'bool') out[c.key] = !!v;
+        else if (c.type === 'bool') out[c.key] = (v === true || v === 'TRUE' || v === 'true' || v === 1 || v === '1');
         else out[c.key] = v;
       }
       out.updatedAt = r.updatedAt || null;   // per-row merge stamp (see SyncEngine._stampChanges)
@@ -320,6 +320,17 @@ function deserializeFromSheet(pulledData, opts) {
   const audit = !!(opts && opts.audit);
   if (!pulledData || !pulledData.tabs) throw new Error('Empty or malformed response');
   const tabs = pulledData.tabs;
+  // SharePoint/Sheet hand yes/no columns back as the WORDS "TRUE"/"FALSE". Reading
+  // them with !! turned every "FALSE" into true (any non-empty string is truthy),
+  // which silently switched on reducedCharge / noAutoMatch / lateFeeWaived and the
+  // per-day late fee on synced rows. Turn every yes/no column into a real boolean
+  // here, once, before any tab is read.
+  const isYes = v => v === true || v === 'TRUE' || v === 'true' || v === 1 || v === '1';
+  for (const [tabName, def] of Object.entries(window.SHEET_SCHEMA || {})) {
+    const boolKeys = ((def && def.columns) || []).filter(c => c.type === 'bool').map(c => c.key);
+    if (!boolKeys.length || !Array.isArray(tabs[tabName])) continue;
+    tabs[tabName].forEach(r => { if (r) boolKeys.forEach(k => { if (r[k] != null && r[k] !== '') r[k] = isYes(r[k]); }); });
+  }
   if (!audit) RestoreLog.reset();
   const state = JSON.parse(JSON.stringify(window.SEED));  // start from seed shape
   state.uiState = Store.state.uiState || { selectedPropertyId: null, propertyTab: 'summary' };
@@ -330,6 +341,7 @@ function deserializeFromSheet(pulledData, opts) {
   // Same one-time-seed gate for the roster: losing it re-seeds four people who
   // may have been deliberately removed, on every reload.
   state._employeesSeeded = Store.state._employeesSeeded || state._employeesSeeded;
+  state._boolFlagHeal1 = Store.state._boolFlagHeal1 || state._boolFlagHeal1;
   // Local bookkeeping that must survive a pull. These are not Sheet columns; dropping
   // them re-armed the one-time tombstone audit (which then cleared every legitimate
   // deletion record) and made both engines fall back to the retired size heuristic.
@@ -528,8 +540,17 @@ function deserializeFromSheet(pulledData, opts) {
     // legacy-migration in validateRentLinks doesn't fire (and mark dirty) on every open.
     if (typeof out.linkedTxIds === 'string') out.linkedTxIds = out.linkedTxIds ? out.linkedTxIds.split(',').map(x => x.trim()).filter(Boolean) : [];
     else if (!Array.isArray(out.linkedTxIds)) out.linkedTxIds = out.linkedTxId ? [out.linkedTxId] : [];
-    out.reducedCharge = !!out.reducedCharge;
-    out.noAutoMatch = !!out.noAutoMatch;
+    // A reduced-rate settle always records the original charge; "reduced" with no
+    // original is the old yes/no misread, not a real settle.
+    out.reducedCharge = out.reducedCharge === true && out.originalCharge != null && out.originalCharge !== '';
+    // "Don't auto-match" is a short-lived local guard after an accidental unmark.
+    // The misread wrote TRUE for it on nearly every row in SharePoint, so take this
+    // device's own value and never the server's.
+    const localRow = (Store.state.rentLedger || []).find(x => x.id === out.id);
+    out.noAutoMatch = !!(localRow && localRow.noAutoMatch === true);
+    ['originalCharge', 'prorateDays', 'prorateDim', 'splitTenant', 'splitPha'].forEach(k => {
+      if (out[k] === '' || out[k] == null) out[k] = null; else if (typeof out[k] !== 'number') out[k] = isNaN(parseFloat(out[k])) ? null : parseFloat(out[k]);
+    });
     return out;
   });
   // The Sheet can carry duplicate / mixed-format ledger rows (same tenant+month posted
