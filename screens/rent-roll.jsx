@@ -335,6 +335,33 @@ const RG_STYLE = '@media (max-width: 1100px) { .rg-wrap { grid-template-columns:
 // Payments and expenses can be moved or split across months from there — the same
 // month assignment the Rental P&L uses, so both pages always agree.
 const RG_LINK = { background: 'none', border: 'none', padding: 0, color: 'var(--blue)', font: 'inherit', fontSize: 11, cursor: 'pointer' };
+// Under a line that is one part of a split transaction: the full amount, and a
+// "show parts" list of every part (home, category, amount, month counted in).
+function RgSplitNote({ tx, slice }) {
+  const [open, setOpen] = useState(false);
+  if (!tx || slice == null || !tx.splits || tx.splits.length < 2) return null;
+  const bankYm = (tx.date || '').slice(0, 7);
+  return (
+    <div className="tiny" style={{color: 'var(--ink-3)', marginTop: 2}}>
+      Split · part of a {fmtMoney(Math.abs(tx.amount || 0))} transaction in {tx.splits.length} parts{' '}
+      <button onClick={() => setOpen(!open)} style={RG_LINK}>{open ? 'hide parts' : 'show parts'}</button>
+      {open && (
+        <div style={{margin: '4px 0 2px', padding: '4px 8px', background: 'var(--paper-2, rgba(0,0,0,0.03))', borderRadius: 4}}>
+          {tx.splits.map((sp, i) => {
+            const ms = txMonthAlloc(sp.amount, tx.date, sp.applyMonths).map(a => a.ym);
+            const moved = ms.length && !(ms.length === 1 && ms[0] === bankYm);
+            return (
+              <div key={i} style={{display: 'flex', justifyContent: 'space-between', gap: 8, padding: '2px 0', fontWeight: i === slice ? 600 : 400, color: i === slice ? 'var(--ink)' : undefined}}>
+                <span style={{minWidth: 0}}>{sp.project || 'No property'} · {sp.category || tx.category || ''}{moved ? ' · counted in ' + ms.map(rgMonthName).join(', ') : ''}{i === slice ? ' (this one)' : ''}</span>
+                <span className="mono" style={{whiteSpace: 'nowrap'}}>{fmtMoney(Math.abs(sp.amount || 0))}</span>
+              </div>
+            );
+          })}
+        </div>
+      )}
+    </div>
+  );
+}
 const RG_MON = ['Jan','Feb','Mar','Apr','May','Jun','Jul','Aug','Sep','Oct','Nov','Dec'];
 const RG_MON_LONG = ['January','February','March','April','May','June','July','August','September','October','November','December'];
 function rgShortDate(iso) {
@@ -373,17 +400,22 @@ function rgPayments(r, p) {
   ids.forEach(id => {
     const tx = txById.get(id);
     if (!tx) return;
+    const bankYm = (tx.date || '').slice(0, 7);
+    // A split transaction shows one line per part that lands on this home, so each
+    // part can be seen, and moved to its own month, on its own.
+    if (tx.splits && tx.splits.length) {
+      tx.splits.forEach((sp, i) => {
+        if (!tagged(sp.project) || !isRentPaymentCat(sp.category || tx.category || '', sp.pnlExclude) || !(sp.amount > 0)) return;
+        const alloc = txMonthAlloc(sp.amount, tx.date, sp.applyMonths);
+        const amt = alloc.filter(a => a.ym === r.month).reduce((s, a) => s + a.amount, 0);
+        if (amt > 0) out.push({ tx, amt, slice: i, total: sp.amount, alloc, bankYm });
+      });
+      return;
+    }
     const amt = txRentAmtForMonth(tx, tagged, r.month);
     if (!amt) return;
-    let slice = null;
-    if (tx.splits && tx.splits.length) {
-      const i = tx.splits.findIndex(sp => tagged(sp.project) && /rent/i.test(sp.category || tx.category || '') && sp.amount > 0);
-      slice = i >= 0 ? i : null;
-    }
-    const src = slice != null ? tx.splits[slice] : tx;
-    const total = (src && src.amount) || 0;
-    const alloc = txMonthAlloc(total, tx.date, src && src.applyMonths);
-    out.push({ tx, amt, slice, total, alloc, bankYm: (tx.date || '').slice(0, 7) });
+    const alloc = txMonthAlloc(tx.amount || 0, tx.date, tx.applyMonths);
+    out.push({ tx, amt, slice: null, total: tx.amount || 0, alloc, bankYm });
   });
   return out.sort((a, b) => (a.tx.date || '').localeCompare(b.tx.date || ''));
 }
@@ -810,6 +842,7 @@ function RgMonthPanel({ tenant, ym, row, pnl, onMarkPaid, onNotice, onApply }) {
                 <div className="tiny dim" style={{overflowWrap: 'anywhere'}}>{x.tx.desc || x.tx.payee || ''}</div>
                 {x.bankYm !== ym && <div className="tiny" style={{color: 'var(--blue)'}}>Received in {rgMonthName(x.bankYm)}, counted here</div>}
                 {others.length > 0 && <div className="tiny" style={{color: 'var(--blue)'}}>Part of a {fmtMoney(x.total)} payment · also counted in {others.map(a => rgMonthName(a.ym)).join(', ')}</div>}
+                <RgSplitNote tx={x.tx} slice={x.slice}/>
                 <div className="row gap-12">
                   <button onClick={() => rgOpenTransactions([x.tx.id], 'Payment ' + rgShortDate(x.tx.date) + ' · ' + tenant.name)} style={{background: 'none', border: 'none', padding: 0, marginTop: 3, color: 'var(--blue)', font: 'inherit', fontSize: 11, cursor: 'pointer'}}>Open transaction</button>
                   <button onClick={() => onApply({ txId: x.tx.id, slice: x.slice, total: x.total, date: x.tx.date, desc: x.tx.desc || x.tx.payee || '' })} style={{background: 'none', border: 'none', padding: 0, marginTop: 3, color: 'var(--blue)', font: 'inherit', fontSize: 11, cursor: 'pointer'}}>Move or split across months</button>
@@ -856,6 +889,7 @@ function RgMonthPanel({ tenant, ym, row, pnl, onMarkPaid, onNotice, onApply }) {
               <div>{x.category || 'Expense'}</div>
               <div className="tiny dim" style={{overflowWrap: 'anywhere'}}>{rgShortDate(x.date)} · {x.desc || x.payee || ''}</div>
               {x.moved && <div className="tiny" style={{color: 'var(--blue)'}}>Paid in {rgMonthName(x.bankYm)}, counted here</div>}
+              <RgSplitNote tx={(Store.state.transactions || []).find(t => t.id === x.txId)} slice={x.slice}/>
               <div className="row gap-12">
                 <button onClick={() => rgOpenTransactions([x.txId], (x.category || 'Expense') + ' ' + rgShortDate(x.date) + ' · ' + ((p && p.address) || ''))} style={{background: 'none', border: 'none', padding: 0, marginTop: 3, color: 'var(--blue)', font: 'inherit', fontSize: 11, cursor: 'pointer'}}>Open transaction</button>
                 <button onClick={() => onApply({ txId: x.txId, slice: x.slice, total: x.total, date: x.date, desc: x.desc || x.payee || '' })} style={{background: 'none', border: 'none', padding: 0, marginTop: 3, color: 'var(--blue)', font: 'inherit', fontSize: 11, cursor: 'pointer'}}>Move or split across months</button>
@@ -1002,7 +1036,7 @@ function VacantRentalsView() {
               <div className="up dim" style={{fontSize: 11, marginBottom: 2}}>Expenses · {rgMonthName(curYm)}</div>
               <RgRecurring p={sel.p} ym={curYm} exp={sel.exp} rowStyle={{...line, fontSize: 13}}/>
               {sel.exp.lines.map(x => (
-                <div key={x.id} style={{...line, fontSize: 13}}><span style={{minWidth: 0}}>{x.category}<div className="tiny dim">{rgShortDate(x.date)} · {x.desc || x.payee || ''}</div><button onClick={() => rgOpenTransactions([x.txId], (x.category || 'Expense') + ' ' + rgShortDate(x.date) + ' · ' + sel.p.address)} style={{background: 'none', border: 'none', padding: 0, marginTop: 3, color: 'var(--blue)', font: 'inherit', fontSize: 11, cursor: 'pointer'}}>Open transaction</button></span><span className="mono" style={{color: 'var(--brick)', whiteSpace: 'nowrap'}}>{fmtMoney(-x.amount)}</span></div>
+                <div key={x.id} style={{...line, fontSize: 13}}><span style={{minWidth: 0}}>{x.category}<div className="tiny dim">{rgShortDate(x.date)} · {x.desc || x.payee || ''}</div><RgSplitNote tx={(Store.state.transactions || []).find(t => t.id === x.txId)} slice={x.slice}/><button onClick={() => rgOpenTransactions([x.txId], (x.category || 'Expense') + ' ' + rgShortDate(x.date) + ' · ' + sel.p.address)} style={{background: 'none', border: 'none', padding: 0, marginTop: 3, color: 'var(--blue)', font: 'inherit', fontSize: 11, cursor: 'pointer'}}>Open transaction</button></span><span className="mono" style={{color: 'var(--brick)', whiteSpace: 'nowrap'}}>{fmtMoney(-x.amount)}</span></div>
               ))}
               {sel.exp.lines.length === 0 && <div className="small dim" style={{padding: '6px 0'}}>No other expenses this month.</div>}
               <div style={{...line, borderTop: '1px solid var(--rule-soft)', marginTop: 4, paddingTop: 8}}><b>Cost of sitting empty</b><span className="mono" style={{fontWeight: 700, color: 'var(--brick)'}}>{fmtMoney(sel.exp.total)}</span></div>
